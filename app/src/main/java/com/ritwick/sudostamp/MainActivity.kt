@@ -123,6 +123,9 @@ class MainActivity : Activity() {
     /** The request the approval screen is showing, so it is drawn once, not on every sync. */
     private var shownRequest = -1L
 
+    /** The request whose notification was told to stop ringing, so it is told once. */
+    private var quietedRequest = -1L
+
     /** The pairing state last drawn, so the screen redraws only when it changes. */
     private var shownPairing: PairingSession.View? = null
 
@@ -179,6 +182,10 @@ class MainActivity : Activity() {
         val listening: Boolean,
         val address: String,
         val dnd: Dnd,
+        /** Android 14+ lets the user take the full-screen prompt away; false only then. */
+        val fullScreen: Boolean,
+        /** The user turned the approval channel's sound off or lowered its importance. */
+        val channelQuiet: Boolean,
         val biometric: Int,
         /** Away mode: when it ends ([Away.NEVER] until resumed), or [Away.OFF] when not away. */
         val away: Long,
@@ -241,8 +248,10 @@ class MainActivity : Activity() {
         if (i?.action == Intent.ACTION_VIEW) return
         val id = i?.getLongExtra(AgentService.EXTRA_REQUEST, -1L) ?: -1L
         if (id >= 0) {
-            tappedRequest = id
-            notifiedRequest = id
+            // A full-screen launch grants the lock-screen rule but not the automatic prompt.
+            val grant = ApprovalAlert.grant(i!!.getBooleanExtra(AgentService.EXTRA_FULL_SCREEN, false))
+            if (grant.tapped) tappedRequest = id
+            if (grant.notified) notifiedRequest = id
         }
     }
 
@@ -295,6 +304,12 @@ class MainActivity : Activity() {
     }
 
     private fun deviceLocked(): Boolean = getSystemService(KeyguardManager::class.java).isDeviceLocked
+
+    /** The lock screen is up. Differs from [deviceLocked]: a trust agent (Smart Lock) or the lock
+     *  grace period leave the device "unlocked" while the keyguard still shows, which is exactly a
+     *  phone waking in a pocket. What may be DRAWN follows [deviceLocked]; whether the person has
+     *  really looked at the phone (to stop the ringing) follows this. */
+    private fun keyguardUp(): Boolean = getSystemService(KeyguardManager::class.java).isKeyguardLocked
 
     /** True while this activity is allowed to be drawn over the lock screen (see [show]). */
     private var overKeyguard = false
@@ -392,6 +407,8 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         resumed = false
+        // The screen went off or the PIN screen was left without a callback: Approve must work again.
+        unlockingFor = -1L
         // A secret half typed does not wait in a window the person left.
         clearSecretField()
         super.onPause()
@@ -434,6 +451,8 @@ class MainActivity : Activity() {
         listening = AgentService.listening,
         address = address(),
         dnd = dnd(),
+        fullScreen = AgentService.canFullScreen(this),
+        channelQuiet = approvalChannelQuiet(),
         biometric = biometricStatus(),
         away = AwayControl.view(this).let { if (it.away) it.until else Away.OFF },
     )
@@ -489,6 +508,35 @@ class MainActivity : Activity() {
         }
     }
 
+    /** True when the user has lowered the approval channel below HIGH or taken its sound away
+     *  in system Settings: the ringing is frozen into the channel, so only they can restore it. */
+    private fun approvalChannelQuiet(): Boolean {
+        val c = getSystemService(NotificationManager::class.java)
+            .getNotificationChannel(AgentService.CHANNEL_APPROVAL) ?: return false
+        return c.importance < NotificationManager.IMPORTANCE_HIGH || c.sound == null
+    }
+
+    /** Opens the approval channel's settings, where its sound and importance are. */
+    private fun openApprovalChannelSettings() {
+        runCatching {
+            startActivity(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                .putExtra(Settings.EXTRA_CHANNEL_ID, AgentService.CHANNEL_APPROVAL))
+        }.onFailure { runCatching { startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+            .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)) } }
+    }
+
+    /** Where the user lets the approval take over a locked screen (Android 14+); the app's
+     *  notification settings on a build without that page. */
+    private fun openFullScreenSettings() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        runCatching {
+            startActivity(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT)
+                .setData(Uri.parse("package:$packageName")))
+        }.onFailure { runCatching { startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+            .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)) } }
+    }
+
     /** Opens Do Not Disturb's own settings, for a mode that lets no app through. */
     private fun openDndSettings() {
         runCatching { startActivity(Intent(Settings.ACTION_ZEN_MODE_PRIORITY_SETTINGS)) }
@@ -523,7 +571,7 @@ class MainActivity : Activity() {
                 tappedRequest = -1L
                 renderApproval(p)
                 // A secret is typed first: its prompt opens from Send.
-                if (p.secret == null) prompt(p)
+                if (p.secret == null) requestPrompt(p)
             }
             p != null && promptFor == null && !(screen == Screen.APPROVAL && shownRequest == p.id) -> {
                 // Any other request is shown, and waits for a tap on Approve.
@@ -540,8 +588,24 @@ class MainActivity : Activity() {
             screen == Screen.SETUP && shownSetup != setupState() -> render()
             screen == Screen.PAIRING && shownPairing != AgentService.pairing.view() -> renderPairing()
         }
+        // The approval screen is showing this request, and the phone is unlocked or the person
+        // pressed Approve: the notification stops ringing (it stays in the shade).
+        quietIfDeliberate()
         // A new history entry arrives while the list is open: redraw it (cheap: at most 100).
         if (screen == Screen.HISTORY && shownHistory != HistoryStore.get(this).entries()) renderHistory()
+    }
+
+    /**
+     * Tells the service to stop the ringing, once per request, when [ApprovalAlert.quietNow] says
+     * so. Locked, the screen merely being up does not count (a full-screen launch in a pocket);
+     * the prompt opening does, so [prompt] calls this too.
+     */
+    private fun quietIfDeliberate() {
+        val p = AgentService.currentRequest()?.takeIf { !it.isResolved } ?: return
+        if (!resumed || screen != Screen.APPROVAL || shownRequest != p.id || quietedRequest == p.id) return
+        if (!ApprovalAlert.quietNow(true, keyguardUp(), promptFor === p)) return
+        quietedRequest = p.id
+        AgentService.quiet(this, p.id)
     }
 
     override fun onRequestPermissionsResult(
@@ -804,6 +868,22 @@ class MainActivity : Activity() {
                     // stock Android has the same list. One destination that works on both.
                     (if (channel) getString(R.string.action_allow) else getString(R.string.action_settings)) to
                         ::openDndSettings
+                ))
+            }
+            if (s.channelQuiet) {
+                addView(divider())
+                addView(checkRow(
+                    R.drawable.ic_notifications, false, getString(R.string.check_channel),
+                    getString(R.string.check_channel_quiet),
+                    getString(R.string.action_settings) to ::openApprovalChannelSettings
+                ))
+            }
+            if (!s.fullScreen) {
+                addView(divider())
+                addView(checkRow(
+                    R.drawable.ic_notifications, false, getString(R.string.check_fullscreen),
+                    getString(R.string.check_fullscreen_off),
+                    getString(R.string.action_allow) to ::openFullScreenSettings
                 ))
             }
             addView(divider())
@@ -1208,7 +1288,7 @@ class MainActivity : Activity() {
             }, matchWrap(top = dp(if (asked != null) 12 else 24)))
 
             addView(button(getString(R.string.approval_approve), Kind.PRIMARY, R.drawable.ic_lock) {
-                if (promptFor == null && !p.isResolved && resumed) prompt(p)
+                if (promptFor == null && !p.isResolved && resumed) requestPrompt(p)
             }, matchWrap(top = dp(20)))
             addView(button(getString(R.string.deny), Kind.DANGER) { deny(p) }, matchWrap(top = dp(12)))
             entrance()
@@ -1467,7 +1547,7 @@ class MainActivity : Activity() {
             bytes.fill(0)
             clearSecretField()
         }
-        if (a != null) prompt(p, a)
+        if (a != null) requestPrompt(p, a)
     }
 
     // ------------------------------------------------------------------ result
@@ -1641,12 +1721,37 @@ class MainActivity : Activity() {
         return c
     }
 
+    /** The request an unlock is being asked for, so a second tap does not ask again. */
+    private var unlockingFor = -1L
+
+    /**
+     * Starts the signing prompt, but never over the keyguard: the screen lock is asked for first
+     * and the prompt starts only once it is dismissed, for the same request and only if that is
+     * still the pending one. A cancelled or failed unlock does nothing: the request stays pending,
+     * keeps ringing and times out normally; it is never denied from here.
+     */
+    private fun requestPrompt(p: Approval, answer: SecretProtocol.Answer? = null) {
+        if (ApprovalAlert.promptStart(keyguardUp()) == ApprovalAlert.PromptStart.NOW) return prompt(p, answer)
+        if (unlockingFor == p.id) return
+        unlockingFor = p.id
+        getSystemService(KeyguardManager::class.java).requestDismissKeyguard(this,
+            object : KeyguardManager.KeyguardDismissCallback() {
+                override fun onDismissSucceeded() {
+                    unlockingFor = -1L
+                    if (AgentService.currentRequest() === p && !p.isResolved && promptFor == null && resumed) prompt(p, answer)
+                }
+                override fun onDismissCancelled() { unlockingFor = -1L }
+                override fun onDismissError() { unlockingFor = -1L }
+            })
+    }
+
     /** [answer]: the sealed value for a secret request (what K signs); null for sudo. */
     private fun prompt(p: Approval, answer: SecretProtocol.Answer? = null) {
         if ((answer != null) != (p.secret != null)) return
         val cancel = CancellationSignal()
         promptFor = p
         promptCancel = cancel
+        quietIfDeliberate()
         /** True if this prompt is still the open one; a superseded prompt only denies. */
         fun current() = promptCancel === cancel
 

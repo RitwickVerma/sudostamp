@@ -157,8 +157,11 @@ installer built: `uninstall` removes only that, `doctor` reads the patch state f
    EOF; `readFrame` returns `null` on a clean EOF. A test that reconnects per request hides this.
 2. `POST_NOTIFICATIONS` must be requested at runtime; the notification *is* the prompt. Symptom:
    only `Suppressing notification … by user request` in logcat.
-3. Channel importance is frozen at creation: `sudostamp-listener` (LOW) and `sudostamp-approval`
-   (HIGH) must stay separate channels.
+3. Channel importance, sound and vibration are frozen at creation: `sudostamp-listener` (LOW) and
+   `sudostamp-approval-v2` (HIGH, alarm tone, strong vibration; `ApprovalAlert`) must stay separate
+   channels. There are three: `sudostamp-approval-v2` (rings), `sudostamp-approval-quiet` (the same
+   request once seen: LOW, silent) and the old `sudostamp-approval`, which `ensureChannels` deletes.
+   Changing the approval alert means a new id and deleting the old one.
 4. A visible activity gets no `onResume` when a request lands: the service calls `onChange`, and
    `sync()` prompts. Prompt only from a resumed activity.
 5. A request must resolve exactly once (`Approval`): the listener's timeout and a late fingerprint

@@ -2,6 +2,22 @@
 
 Versions are the app's `versionName`. The host-side tooling is versioned with the repo.
 
+## Unreleased
+
+### Approvals are harder to miss
+- An approval request now rings like a call: the phone's alarm tone and a long vibration repeat
+  until you answer or the 60 seconds run out, instead of one ding. Silent mode and Do Not
+  Disturb still apply. It stops ringing when the approval screen is showing it.
+- On a locked phone a sudo request opens the approval screen by itself, showing only the
+  computer's name; the fingerprint is still needed. Secret requests only ring. On Android 14+ you
+  may have to allow this once: the setup screen shows a *Lock screen* row with a button for it. The
+  screen waits for your tap on *Approve*, which asks for your screen lock first and then the
+  fingerprint; the ringing goes on until the fingerprint prompt opens.
+- The setup screen says when the approval sound has been turned down in system settings.
+- The approval notification channel is new; the old *Approval requests* entry in system settings
+  is replaced, and any change you made to it (such as the Do Not Disturb override) is to be made
+  again.
+
 ## 2.0.0 — 2026-11-24
 
 Programs on a paired computer can ask your phone for a secret, which you type or fill and approve

@@ -8,6 +8,10 @@ import android.app.Service
 import android.content.Context
 import android.content.ComponentName
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.RingtoneManager
+import android.net.Uri
+import android.os.Build
 import android.graphics.drawable.Icon
 import android.os.Handler
 import android.os.IBinder
@@ -47,13 +51,20 @@ class AgentService : Service() {
          * you do not see is a failed approval.
          */
         const val CHANNEL_PERSISTENT = "sudostamp-listener"
-        const val CHANNEL_APPROVAL = "sudostamp-approval"
+        const val CHANNEL_APPROVAL = ApprovalAlert.CHANNEL
 
         /** Intent action behind the notification's Deny button. */
         const val ACTION_DENY = "com.ritwick.sudostamp.DENY"
 
+        /** Intent action: the approval screen is showing a request, so its notification stops ringing. */
+        const val ACTION_QUIET = "com.ritwick.sudostamp.QUIET"
+
         /** Intent action behind the ongoing notification's Resume button (Away mode). */
         const val ACTION_RESUME = "com.ritwick.sudostamp.RESUME"
+
+        /** Set on the full-screen launch's intent only: the screen it opens shows the request and
+         *  waits for a tap on Approve, instead of opening the fingerprint prompt as a tap does. */
+        const val EXTRA_FULL_SCREEN = "com.ritwick.sudostamp.FULL_SCREEN"
 
         /** The request a notification (and its Deny button) was posted for ([Approval.id]). */
         const val EXTRA_REQUEST = "com.ritwick.sudostamp.REQUEST"
@@ -84,6 +95,15 @@ class AgentService : Service() {
          * the listener is single-threaded -- there is nothing to queue.
          */
         @Volatile private var current: Approval? = null
+
+        /** Serialises every post and cancel of [APPROVAL_NOTIF_ID]: the quiet re-post runs on the
+         *  main thread, the end of a request on the listener thread, and a late re-post for a
+         *  finished request must neither resurrect it nor overwrite the next one's. */
+        private val notifLock = Any()
+
+        /** The request the approval screen has shown (guarded by [notifLock]): its notification is
+         *  posted quiet from then on, whichever post comes next. */
+        private var quietedId = -1L
 
         /** When a paired computer's request may not be put to the user: see [Limiter].
          *  Process-wide, like the listener. */
@@ -168,21 +188,72 @@ class AgentService : Service() {
          */
         fun ensureChannels(ctx: Context) {
             val nm = ctx.getSystemService(NotificationManager::class.java)
-            for ((id, important) in listOf(CHANNEL_PERSISTENT to false, CHANNEL_APPROVAL to true)) {
+            for (id in listOf(CHANNEL_PERSISTENT, CHANNEL_APPROVAL, ApprovalAlert.CHANNEL_QUIET)) {
+                val approval = id == CHANNEL_APPROVAL
                 nm.createNotificationChannel(
                     NotificationChannel(
                         id,
-                        ctx.getString(if (important) R.string.channel_approval else R.string.channel_listener),
-                        if (important) NotificationManager.IMPORTANCE_HIGH
+                        ctx.getString(when (id) {
+                            CHANNEL_APPROVAL -> R.string.channel_approval
+                            ApprovalAlert.CHANNEL_QUIET -> R.string.channel_approval_quiet
+                            else -> R.string.channel_listener
+                        }),
+                        if (approval) NotificationManager.IMPORTANCE_HIGH
                         else NotificationManager.IMPORTANCE_LOW
                     ).apply {
                         // Shown under each channel in system Settings, where the user decides
                         // what may interrupt them -- the one place a name alone is not enough.
-                        description = ctx.getString(
-                            if (important) R.string.channel_approval_desc else R.string.channel_listener_desc
-                        )
+                        description = ctx.getString(when (id) {
+                            CHANNEL_APPROVAL -> R.string.channel_approval_desc
+                            ApprovalAlert.CHANNEL_QUIET -> R.string.channel_approval_quiet_desc
+                            else -> R.string.channel_listener_desc
+                        })
+                        if (approval) {
+                            // One ding was missed while the phone was in a game. Ring tone and a
+                            // long buzz; USAGE_NOTIFICATION_RINGTONE (never USAGE_ALARM), so silent
+                            // mode and Do Not Disturb still decide whether it may be heard.
+                            setSound(approvalTone(), AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                .build())
+                            vibrationPattern = ApprovalAlert.VIBRATION
+                            enableVibration(true)
+                        } else if (id == ApprovalAlert.CHANNEL_QUIET) {
+                            setSound(null, null)
+                            enableVibration(false)
+                        }
                     }
                 )
+            }
+            // The one-ding channel: its sound is frozen, so it is replaced, not edited.
+            nm.deleteNotificationChannel(ApprovalAlert.OLD_CHANNEL)
+        }
+
+        /** The default alarm tone, else the ringtone, else the default notification sound. */
+        private fun approvalTone(): Uri? {
+            val alarm = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+            val ringtone = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            return when (ApprovalAlert.tone(alarm != null, ringtone != null)) {
+                ApprovalAlert.Tone.ALARM -> alarm
+                ApprovalAlert.Tone.RINGTONE -> ringtone
+                ApprovalAlert.Tone.NOTIFICATION -> RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            }
+        }
+
+        /** Whether the system lets this app raise a full-screen prompt (a permission the user can
+         *  revoke on Android 14+; granted at install before that). */
+        fun canFullScreen(ctx: Context): Boolean =
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
+                ctx.getSystemService(NotificationManager::class.java).canUseFullScreenIntent()
+
+        /**
+         * The approval screen is showing request [id]: stop the ringing but keep the notification
+         * (the person may leave the app and come back to it). The service acts only if that
+         * request is still the current, pending one.
+         */
+        fun quiet(ctx: Context, id: Long) {
+            runCatching {
+                ctx.startService(Intent(ctx, AgentService::class.java).setAction(ACTION_QUIET).putExtra(EXTRA_REQUEST, id))
             }
         }
 
@@ -236,6 +307,12 @@ class AgentService : Service() {
                     p.deny(Approval.How.DENIED_FROM_NOTIFICATION)
                 ) {
                     Log.i(TAG, "denied from the notification")
+                }
+            }
+            ACTION_QUIET -> {
+                val p = current
+                if (p != null && p.id == intent.getLongExtra(EXTRA_REQUEST, -1) && !p.isResolved) {
+                    notifyApprovalNeeded(p, quiet = true)
                 }
             }
             ACTION_RESUME -> AwayControl.clear(this)   // the ongoing notification's Resume button
@@ -531,8 +608,11 @@ class AgentService : Service() {
             // Resolved whichever way await ended, so a prompt still on screen is
             // told to come down rather than collect a fingerprint for nothing.
             p.deny(Approval.How.CANCELLED)
-            current = null
-            resetNotification()
+            synchronized(notifLock) {
+                current = null
+                quietedId = -1L
+                resetNotification()
+            }
             changed()
         }
     }
@@ -736,7 +816,22 @@ class AgentService : Service() {
 
     // ------------------------------------------------------------------ notify
 
-    private fun notifyApprovalNeeded(p: Approval) {
+    /**
+     * Posts (or re-posts, same id) the approval notification. [quiet] records that the approval
+     * screen has shown [p]; the ring is chosen inside the lock, right before the post, from that
+     * record, so an early quiet cannot be overwritten by the first, ringing post.
+     */
+    private fun notifyApprovalNeeded(p: Approval, quiet: Boolean = false) {
+        // Check and post as one step: a post that lost the race to the end of its request (or to
+        // the next request's own post) must not land at all. Building does no I/O of ours.
+        synchronized(notifLock) {
+            if (current !== p || p.isResolved) return
+            if (quiet) quietedId = p.id
+            mgr().notify(APPROVAL_NOTIF_ID, approvalNotification(p, ApprovalAlert.ring(pending = true, onScreen = quietedId == p.id)))
+        }
+    }
+
+    private fun approvalNotification(p: Approval, ring: ApprovalAlert.Ring): Notification {
         // Both intents name THIS request. The tap opens the fingerprint prompt for it and for
         // nothing else; Deny rejects it and nothing else.
         val i = Intent(this, MainActivity::class.java)
@@ -768,12 +863,34 @@ class AgentService : Service() {
                 Approval.Warning.NEW_COMPUTER -> R.string.notif_approval_text_new
                 else -> R.string.notif_approval_text
             }, p.client),
-            CHANNEL_APPROVAL, pi, denyAction
+            ApprovalAlert.channel(ring), pi, denyAction,
+            timeoutMs = (APPROVAL_TIMEOUT_MS - (System.currentTimeMillis() - p.arrivedAt)).coerceAtLeast(1_000L),
         )
+        generic.setWhen(p.arrivedAt)
         // Never the description: a notification can show on a locked screen (whether it does is
         // the user's lock-screen setting, not ours), on a watch and to any notification listener.
         // The description is only on the approval screen, behind the tap.
-        mgr().notify(APPROVAL_NOTIF_ID, generic.build())
+        // CATEGORY_CALL: an interruption that waits to be answered, which is what this is.
+        // CATEGORY_ALARM is for clocks and timers, and some systems treat it as one.
+        generic.setCategory(Notification.CATEGORY_CALL)
+        // Over the lock screen as a call-style prompt. It carries EXTRA_REQUEST, so MainActivity's
+        // keyguard rule applies (only that pending request). Never for a secret: that is not shown
+        // over the lock screen, it only rings. Never on the quiet re-post.
+        if (ring == ApprovalAlert.Ring.INSISTENT &&
+            ApprovalAlert.fullScreen(p.secret != null, canFullScreen(this))) {
+            // The full-screen launch is NOT the tap: its own request code and a marker extra, so the
+            // activity shows the request and waits for a tap on Approve rather than opening the
+            // fingerprint prompt for a phone that only woke in a pocket.
+            generic.setFullScreenIntent(PendingIntent.getActivity(
+                this, 3, Intent(i).putExtra(EXTRA_FULL_SCREEN, true),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            ), true)
+        }
+        val notification = generic.build()
+        // Sound and vibration repeat until the notification is cancelled, which askUser does on
+        // approve, deny, timeout and cancel.
+        if (ApprovalAlert.insistent(ring)) notification.flags = notification.flags or Notification.FLAG_INSISTENT
+        return notification
     }
 
     /**
@@ -835,9 +952,10 @@ class AgentService : Service() {
         text: String?,
         channelId: String,
         pi: PendingIntent? = null,
-        vararg actions: Notification.Action
+        vararg actions: Notification.Action,
+        timeoutMs: Long = APPROVAL_TIMEOUT_MS,
     ): Notification.Builder {
-        val important = channelId == CHANNEL_APPROVAL
+        val important = channelId != CHANNEL_PERSISTENT
         val b = Notification.Builder(this, channelId)
         b.setContentTitle(title)
             .setSmallIcon(R.drawable.ic_stat_notify)
@@ -861,7 +979,7 @@ class AgentService : Service() {
             b.setWhen(System.currentTimeMillis())
             // Belt and braces: the service cancels it on resolution, but a notification
             // must never outlive the request it is asking about.
-            b.setTimeoutAfter(APPROVAL_TIMEOUT_MS)
+            b.setTimeoutAfter(timeoutMs)
         }
         if (pi != null) b.setContentIntent(pi)
         actions.forEach { b.addAction(it) }
