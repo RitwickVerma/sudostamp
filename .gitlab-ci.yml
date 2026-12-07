@@ -178,7 +178,7 @@ host-e2e:
           - ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
           - registry.fedoraproject.org/fedora:45@sha256:db14be5698ea04f1f9a4f4fb31945205a696a01f1466cf4a7e5f5a77ca3c7a82
           - rockylinux/rockylinux:9@sha256:bb5755f96bec05ff26165e779ec843d7167544be9e50770508f307019a6d05c4
-          - registry.opensuse.org/opensuse/tumbleweed:latest@sha256:8d75d2997058df2cd0821d07e17a285b4548e77781a88c0dae8d1b17dbca3c1b
+          - registry.opensuse.org/opensuse/tumbleweed:latest@sha256:84157626b8479ea93846fb3de0cf908103ca41e988d919e59c85395b1cc224ad
           - archlinux:base-20261122.0.629543@sha256:375a401bb3c6376b37f40b6dfa25067db37ec78d0b7af67ae6315f43a0184a9d
   script:
     - SUDOSTAMP_SRC="$CI_PROJECT_DIR" bash tools/test/e2e.sh
