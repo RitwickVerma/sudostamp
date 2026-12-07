@@ -80,8 +80,9 @@ object QuickTile {
 /** When the approval screen may be drawn over the lock screen. */
 object LockScreen {
     /**
-     * Only the approval of a request the user opened from ITS OWN notification, and only while
-     * that request is still waiting. Everything else (setup, history, computers, pairing, the
+     * Only the approval of a request the user opened from ITS OWN notification, or that its
+     * full-screen launch opened (the same one pending sudo request, never a secret), and only
+     * while that request is still waiting. Everything else (setup, history, computers, pairing, the
      * result) must stay behind the keyguard.
      *
      * Safe because it shows the computer's name and nothing else, and approving still needs a

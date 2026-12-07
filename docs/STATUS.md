@@ -5,6 +5,15 @@ hardware.** In daily use on one Arch Linux host with a Samsung Galaxy foldable (
 2026-09. This file is the verification log: what was checked, how, and what it showed. Release
 notes are in [CHANGELOG.md](../CHANGELOG.md).
 
+## Unreleased — insistent approval alert (branch `feat/insistent-approval-alert`)
+
+Checked on the JVM only (`ApprovalAlertTest`: channel ids, vibration, tone order, ring, quiet and
+full-screen decisions, what a launch grants; each mutated once), `assembleDebug` and `lintDebug`.
+
+| What | How | Result |
+|---|---|---|
+| **Not yet verified:** sound repeats, stops on the approval screen, full-screen over the keyguard, the permission flow | emulator API 34+ (pending) | whether the quiet channel ends an already-looping sound; a full-screen launch shows the screen without opening the prompt; *Lock screen* row and its settings page; upgrade deleting the old channel |
+
 ## 2026-11-24 — releases signed outside Gradle
 
 `release.sh package` now builds the release **unsigned** before any key is decrypted, then signs

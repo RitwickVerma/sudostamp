@@ -36,6 +36,10 @@
     <string name="check_dnd">Do Not Disturb</string>
     <string name="check_dnd_silenced">On, so approvals arrive silently. Add SudoStamp to the apps it lets through</string>
     <string name="check_dnd_mode">This mode lets no apps through, so approvals arrive silently</string>
+    <string name="check_channel">Approval sound</string>
+    <string name="check_channel_quiet">Sound or importance is turned down in system settings, so approvals may not ring</string>
+    <string name="check_fullscreen">Lock screen</string>
+    <string name="check_fullscreen_off">Approvals cannot take over a locked screen until you allow it</string>
     <string name="action_settings">Settings</string>
     <string name="status_silenced">Silenced by Do Not Disturb</string>
     <string name="action_allow">Allow</string>
@@ -221,7 +225,9 @@
     <string name="channel_listener">Listener</string>
     <string name="channel_listener_desc">The always-on notice that keeps the listener running. Quiet by design.</string>
     <string name="channel_approval">Approval requests</string>
-    <string name="channel_approval_desc">A sudo is waiting for your fingerprint. Add SudoStamp to the apps Do Not Disturb lets through, or requests arrive silently.</string>
+    <string name="channel_approval_quiet">Approval waiting</string>
+    <string name="channel_approval_quiet_desc">An approval you have already seen: it stays in the shade, without sound.</string>
+    <string name="channel_approval_desc">A sudo is waiting for your fingerprint. It rings until you answer. Add SudoStamp to the apps Do Not Disturb lets through, or requests arrive silently.</string>
 
     <!-- Secret requests (sudostamp input) -->
     <string name="secret_overline">secret request</string>

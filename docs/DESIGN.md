@@ -41,7 +41,9 @@ Android app (listening on TCP 7777; serves only peers on the Wi-Fi/Ethernet subn
 Android app
   |  SSH2_AGENTC_SIGN_REQUEST  -> refuse unprompted unless: the key of a paired computer
   |                               AND exactly 32 bytes AND not rate-limited
-  |  -> notification "Approve sudo on <computer>?" -> tap (opens the prompt for THAT request)
+  |  -> notification "Approve sudo on <computer>?", ringing until answered; a tap opens the prompt
+  |     for THAT request; on a locked phone a full-screen launch shows that one request's screen
+  |     (never a secret's) and waits for a tap on Approve, which asks for the screen lock first, then the fingerprint
   |  -> BiometricPrompt (CryptoObject over that computer's key) -> fingerprint
   |  -> Keystore signs INSIDE THE TEE
   v
