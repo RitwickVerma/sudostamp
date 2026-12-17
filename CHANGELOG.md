@@ -2,7 +2,10 @@
 
 Versions are the app's `versionName`. The host-side tooling is versioned with the repo.
 
-## Unreleased
+## 2.1.0 — unreleased
+
+Approval requests now ring until you answer, and on a locked phone the approval screen opens by
+itself. Paired computers need no change.
 
 ### Approvals are harder to miss
 - An approval request now rings like a call: the phone's alarm tone and a long vibration repeat
@@ -17,6 +20,10 @@ Versions are the app's `versionName`. The host-side tooling is versioned with th
 - The approval notification channel is new; the old *Approval requests* entry in system settings
   is replaced, and any change you made to it (such as the Do Not Disturb override) is to be made
   again.
+
+### Desktop
+- serde_json updated to 1.0.157 for RUSTSEC-2026-0649. SudoStamp does not use the affected
+  `RawValue` type.
 
 ## 2.0.0 — 2026-11-24
 
