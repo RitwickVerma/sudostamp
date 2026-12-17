@@ -2,7 +2,7 @@
 
 Versions are the app's `versionName`. The host-side tooling is versioned with the repo.
 
-## 2.1.0 — unreleased
+## 2.1.0 — 2026-12-17
 
 Approval requests now ring until you answer, and on a locked phone the approval screen opens by
 itself. Paired computers need no change.

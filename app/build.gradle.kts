@@ -15,8 +15,8 @@ android {
         // would be a lie -- and the unguarded call would crash at key-creation time.
         minSdk = 30
         targetSdk = 36
-        versionCode = 14
-        versionName = "2.0.0"
+        versionCode = 15
+        versionName = "2.1.0"
     }
 
     // No signing config, on purpose: Gradle only ever builds the release UNSIGNED. The release key
