@@ -3,6 +3,7 @@
 //! this program renders what it is given, it never executes it (see `plan_fix` for what a Fix
 //! button may run).
 
+use crate::pam::is_tailnet;
 use crate::text::clean;
 use serde::Deserialize;
 use std::net::SocketAddr;
@@ -95,7 +96,8 @@ impl Report {
 /// What a Fix button does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fix {
-    /// `pkexec <installer> <args>`: only `apply` or `stage`, with at most a concrete `--phone`.
+    /// `pkexec <installer> <args>`: only `apply` or `stage`, with at most a concrete `--phone`
+    /// and, after it, a concrete `--tailnet-phone`.
     Installer(Vec<String>),
     /// Pairing again is the repair: open the Pair tab (with the phone's address when the fix
     /// names one).
@@ -109,7 +111,7 @@ pub enum Fix {
 
 /// The installer's fix strings read `sudo sudostamp apply --phone 1.2.3.4:7777   (explanation)`.
 /// Only the installer's own non-interactive subcommands are run, and only with a literal phone
-/// address: placeholders like `<phone-ip>` and `setup` (which asks questions) go to the Pair tab,
+/// address (and a `--tailnet-phone` only inside Tailscale's ranges): placeholders like `<phone-ip>` and `setup` (which asks questions) go to the Pair tab,
 /// and everything else is displayed, not executed. The privileged program stays the one reviewed
 /// installer.
 pub fn plan_fix(fix: &str) -> Fix {
@@ -134,6 +136,25 @@ pub fn plan_fix(fix: &str) -> Fix {
         [_, sub @ ("apply" | "stage"), "--phone", addr] => match addr.parse::<SocketAddr>() {
             Ok(a) if a.port() != 0 => {
                 Fix::Installer(vec![(*sub).to_string(), "--phone".into(), a.to_string()])
+            }
+            _ => Fix::Pair(None),
+        },
+        [
+            _,
+            sub @ ("apply" | "stage"),
+            "--phone",
+            addr,
+            "--tailnet-phone",
+            tailnet,
+        ] => match (addr.parse::<SocketAddr>(), tailnet.parse::<SocketAddr>()) {
+            (Ok(a), Ok(t)) if a.port() != 0 && t.port() != 0 && is_tailnet(t.ip()) => {
+                Fix::Installer(vec![
+                    (*sub).to_string(),
+                    "--phone".into(),
+                    a.to_string(),
+                    "--tailnet-phone".into(),
+                    t.to_string(),
+                ])
             }
             _ => Fix::Pair(None),
         },
@@ -230,6 +251,48 @@ mod tests {
             vec![r#"{"id":"a","status":"ok","text":"t"}"#; 500].join(",")
         );
         assert_eq!(parse(&many).unwrap().checks.len(), MAX_CHECKS);
+    }
+
+    #[test]
+    fn a_tailnet_fix_runs_only_with_a_concrete_tailnet_address() {
+        let run = |t: &str| {
+            plan_fix(&format!(
+                "sudo sudostamp apply --phone 192.0.2.20:7777 --tailnet-phone {t}   (rebuilds it)"
+            ))
+        };
+        for t in ["100.64.0.10:7777", "[fd7a:115c:a1e0::10]:7777"] {
+            assert_eq!(
+                run(t),
+                Fix::Installer(
+                    ["apply", "--phone", "192.0.2.20:7777", "--tailnet-phone", t]
+                        .map(String::from)
+                        .to_vec()
+                )
+            );
+        }
+        for t in [
+            "192.0.2.9:7777",
+            "100.128.0.1:7777",
+            "[fd00::1]:7777",
+            "100.64.0.10:0",
+            "100.64.0.10",
+            "<tailnet-ip>:7777",
+        ] {
+            assert_eq!(run(t), Fix::Pair(None), "{t}");
+        }
+        assert_eq!(
+            plan_fix(
+                "sudo sudostamp apply --phone <phone-ip>:7777 --tailnet-phone 100.64.0.10:7777"
+            ),
+            Fix::Pair(None)
+        );
+        // The tailnet address alone, or anything after it, is not a form the installer prints.
+        for other in [
+            "sudo sudostamp apply --tailnet-phone 100.64.0.10:7777",
+            "sudo sudostamp apply --phone 192.0.2.20:7777 --tailnet-phone 100.64.0.10:7777 --yes",
+        ] {
+            assert_eq!(plan_fix(other), Fix::Show(other.into()));
+        }
     }
 
     #[test]

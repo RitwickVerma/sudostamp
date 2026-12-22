@@ -1,7 +1,7 @@
-//! Find the SudoStamp block in `/etc/pam.d/sudo` and read the phone's address from the pam_rssh
-//! line, so the app asks the same phone sudo does (world-readable file, no privilege).
+//! Find the SudoStamp block in `/etc/pam.d/sudo` and read the phone's address(es) from the pam_rssh
+//! lines, so the app asks the same phone sudo does (world-readable file, no privilege).
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 /// `install.sh` writes `# >>> SudoStamp >>> managed by ...`: match the start of the line.
 const BEGIN: &str = "# >>> SudoStamp >>>";
@@ -17,10 +17,32 @@ pub enum Error {
     NoAddress,
 }
 
+/// Where sudo asks for the phone: always its LAN address first, then, if the block has a second
+/// pam_rssh line (`install.sh --tailnet-phone`), its tailnet address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Phone {
+    pub lan: SocketAddr,
+    pub tailnet: Option<SocketAddr>,
+}
+
+/// Inside the ranges Tailscale gives out: the installer writes no other second address.
+pub fn is_tailnet(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => a.octets()[0] == 100 && a.octets()[1] & 0xc0 == 64,
+        IpAddr::V6(a) => a.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
+/// The phone's LAN address alone.
 pub fn phone_address(text: &str) -> Result<SocketAddr, Error> {
+    phone(text).map(|p| p.lan)
+}
+
+pub fn phone(text: &str) -> Result<Phone, Error> {
     let mut inside = false;
     let mut blocks = 0;
-    let mut addr = None;
+    // One entry per pam_rssh line, so a damaged first line is never answered with the second's.
+    let mut addrs = Vec::new();
     for line in text.lines() {
         if line.starts_with(BEGIN) {
             if inside {
@@ -33,20 +55,28 @@ pub fn phone_address(text: &str) -> Result<SocketAddr, Error> {
                 return Err(Error::Damaged);
             }
             inside = false;
-        } else if inside && addr.is_none() {
+        } else if inside {
             let rule = line.trim_start();
             if !rule.starts_with('#') && rule.contains("pam_rssh") {
-                addr = rule
-                    .split_whitespace()
-                    .find_map(|t| t.strip_prefix("ssh_agent_addr="))
-                    .and_then(|a| a.parse::<SocketAddr>().ok())
-                    .filter(|a| a.port() != 0);
+                addrs.push(
+                    rule.split_whitespace()
+                        .find_map(|t| t.strip_prefix("ssh_agent_addr="))
+                        .and_then(|a| a.parse::<SocketAddr>().ok())
+                        .filter(|a| a.port() != 0),
+                );
             }
         }
     }
     match (blocks, inside) {
         (0, _) => Err(Error::NoBlock),
-        (1, false) => addr.ok_or(Error::NoAddress),
+        (1, false) => Ok(Phone {
+            lan: addrs.first().copied().flatten().ok_or(Error::NoAddress)?,
+            tailnet: addrs
+                .get(1)
+                .copied()
+                .flatten()
+                .filter(|a| is_tailnet(a.ip())),
+        }),
         _ => Err(Error::Damaged),
     }
 }
@@ -94,6 +124,74 @@ auth       sufficient   pam_rssh.so ssh_agent_addr=192.168.1.20:7777 auth_key_fi
             phone_address(&file(&b)),
             Ok("10.0.0.2:7777".parse().unwrap())
         );
+    }
+
+    /// What `install.sh apply --phone ... --tailnet-phone ...` writes.
+    const TWO: &str = "\
+# >>> SudoStamp >>> managed by tools/install.sh; 'install.sh rollback' removes it
+auth       [success=ignore ignore=ignore default=1]  pam_exec.so quiet /usr/local/sbin/sudostamp-probe first phone=192.0.2.20:7777 keys=/etc/authorized_keys budget=1.5
+auth       [success=done new_authtok_reqd=done default=2]   pam_rssh.so ssh_agent_addr=192.0.2.20:7777 auth_key_file=/etc/authorized_keys/${user}.keys cue
+auth       [success=ignore ignore=ignore default=1]  pam_exec.so quiet /usr/local/sbin/sudostamp-probe phone=100.64.0.10:7777 keys=/etc/authorized_keys budget=2.5
+auth       sufficient   pam_rssh.so ssh_agent_addr=100.64.0.10:7777 auth_key_file=/etc/authorized_keys/${user}.keys cue
+auth       [success=ignore ignore=ignore default=ignore]  pam_exec.so quiet /usr/local/sbin/sudostamp-probe after phone=192.0.2.20:7777 keys=/etc/authorized_keys
+# <<< SudoStamp <<<
+";
+
+    #[test]
+    fn a_second_line_is_the_tailnet_address_and_the_first_stays_the_phones() {
+        let lan = "192.0.2.20:7777".parse().unwrap();
+        assert_eq!(phone_address(&file(TWO)), Ok(lan));
+        assert_eq!(
+            phone(&file(TWO)),
+            Ok(Phone {
+                lan,
+                tailnet: Some("100.64.0.10:7777".parse().unwrap())
+            })
+        );
+        let v6 = TWO.replace("addr=100.64.0.10:7777", "addr=[fd7a:115c:a1e0::10]:7777");
+        assert_eq!(
+            phone(&file(&v6)).unwrap().tailnet,
+            Some("[fd7a:115c:a1e0::10]:7777".parse().unwrap())
+        );
+        assert_eq!(phone(&file(BLOCK)).unwrap().tailnet, None);
+    }
+
+    #[test]
+    fn a_bad_second_address_is_none_and_a_bad_first_is_not_replaced_by_the_second() {
+        for bad in [
+            "100.64.0.10",
+            "100.64.0.10:0",
+            "phone:7777",
+            "192.0.2.9:7777",
+        ] {
+            let b = TWO.replace("addr=100.64.0.10:7777", &format!("addr={bad}"));
+            let p = phone(&file(&b)).unwrap();
+            assert_eq!(p.tailnet, None, "{bad}");
+            assert_eq!(p.lan, "192.0.2.20:7777".parse().unwrap());
+        }
+        let b = TWO.replace("addr=192.0.2.20:7777", "addr=phone:7777");
+        assert_eq!(phone(&file(&b)), Err(Error::NoAddress));
+        assert_eq!(
+            phone(&TWO.replace("# <<< SudoStamp <<<\n", "")),
+            Err(Error::Damaged)
+        );
+    }
+
+    #[test]
+    fn the_tailnet_ranges_end_where_tailscales_do() {
+        for (ip, want) in [
+            ("100.64.0.0", true),
+            ("100.127.255.255", true),
+            ("100.63.255.255", false),
+            ("100.128.0.0", false),
+            ("10.64.0.1", false),
+            ("fd7a:115c:a1e0::10", true),
+            ("fd7a:115c:a1e0:ffff::1", true),
+            ("fd7a:115c:a1e1::1", false),
+            ("fd00::1", false),
+        ] {
+            assert_eq!(is_tailnet(ip.parse().unwrap()), want, "{ip}");
+        }
     }
 
     #[test]

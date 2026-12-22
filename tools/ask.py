@@ -63,16 +63,25 @@ def root_safe(path):
         return False
 
 
-def block_settings(text):
-    """(phone, keydir) from the SudoStamp block of sudo's PAM file, or None without a block."""
+def block_body(text):
+    """The lines inside the SudoStamp block of sudo's PAM file, or None without a block."""
     lines = text.splitlines()
     try:
         b = next(i for i, l in enumerate(lines) if l.startswith(BEGIN))
         e = next(i for i, l in enumerate(lines) if i > b and l.startswith(END))
     except StopIteration:
         return None
+    return lines[b + 1:e]
+
+
+def block_settings(text):
+    """(phone, keydir) from the SudoStamp block, or None without one. The phone is the first
+    address: the LAN one."""
+    body = block_body(text)
+    if body is None:
+        return None
     phone = keys = None
-    for l in lines[b + 1:e]:
+    for l in body:
         for w in l.split():
             if w.startswith("phone=") and phone is None:
                 phone = w[len("phone="):]
@@ -81,6 +90,21 @@ def block_settings(text):
             elif w.startswith("ssh_agent_addr=") and phone is None:
                 phone = w[len("ssh_agent_addr="):]
     return phone, keys or "/etc/authorized_keys"
+
+
+def block_checks(text):
+    """What sudo's own probes would check, in order: [phone=<addr>, keys=<dir>(, budget=<s>)] for each
+    probe line before a pam_rssh line. One for a LAN-only block, two with a tailnet address."""
+    out = []
+    for l in block_body(text) or []:
+        words = l.split()
+        if l.lstrip().startswith("#") or PROBE not in words:
+            continue
+        args = words[words.index(PROBE) + 1:]
+        if args[:1] == ["after"]:
+            continue
+        out.append([a for k in ("phone=", "keys=", "budget=") for a in args if a.startswith(k)])
+    return out
 
 
 def paused(uid, now=None, f=None):
@@ -158,7 +182,8 @@ def ready(user, uid):
                    "this does not run. Remove that rule for this user to use sudostamp ask." % RUNNER)
     try:
         with open(PAM) as f:
-            settings = block_settings(f.read())
+            text = f.read()
+        settings, checks = block_settings(text), block_checks(text)
     except OSError:
         settings = None
     if settings is None:
@@ -170,13 +195,18 @@ def ready(user, uid):
     phone, keys = settings
     if phone and root_safe(PROBE):
         env = dict(os.environ, PAM_USER=user)
-        r = subprocess.run([PROBE, "check", "phone=" + phone, "keys=" + keys], env=env,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=10)
-        if r.returncode != 0:
-            raise Stop(NOT_READY, "ready", "the phone at %s did not answer with %s's key within 4 s: "
-                       "it is away, asleep, SudoStamp is closed or set to Away, or it was paired "
-                       "again. Nothing was asked." % (phone, user))
+        # Ready if any address answers: sudo tries them in this order, with these budgets (4 s in all).
+        checks = checks or [["phone=" + phone, "keys=" + keys]]
+        for args in checks:
+            r = subprocess.run([PROBE, "check"] + args, env=env,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=10)
+            if r.returncode == 0:
+                return
+        raise Stop(NOT_READY, "ready", "the phone at %s did not answer with %s's key within 4 s: "
+                   "it is away, asleep, SudoStamp is closed or set to Away, or it was paired "
+                   "again. Nothing was asked."
+                   % (" or ".join(a[0][len("phone="):] for a in checks), user))
 
 
 def build(args):
