@@ -19,6 +19,7 @@ Checked on the JVM and against fake phones only. **Not run on an emulator, a pho
 | stored record | `HostsTest`: round trips, records of every earlier version, damaged pins | old records have no pins and are written back unchanged |
 | mutants | each guard broken once: 41 in the app (`Net.admit`, `Tailnet`, `Reach`, `Host`, the v4 hashes, the session), 18 in `pair.py` | all red. One was green first: nothing proved that a yes for one computer is forgotten before the next pairing; the test was added |
 | build | `lintDebug`, `assembleDebug` | ok |
+| secrets over a pinned peer (last commit, droppable) | `SecretGateTest`, `TailnetTest`; 2 mutants | same pin rule as sudo; both red; 309 JVM tests, 0 failures |
 | **Not yet verified:** the switch and its fingerprint prompt, *Finish* by QR code, *Turn off*, the *Over Tailscale* label, `AgentService`'s wiring | emulator (pending) | |
 | **Not yet verified:** a sudo approved with the phone on mobile data; another tailnet node refused; Android's own view of the VPN network | a phone and a computer on one tailnet (pending) | |
 

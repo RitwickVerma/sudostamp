@@ -95,6 +95,8 @@ class Reach(private val way: Net.Way, private val peer: InetAddress) {
         if (tailnet && (h == null || !serves(h))) Refusal.NOT_PINNED_TAILNET else null
 
     /** Whether the extension [name] is looked at at all. Over the tailnet only the description of a
-     *  sudo is: every pairing message is refused before it can touch a pairing, and so are secrets. */
-    fun allows(name: String): Boolean = !tailnet || name == AgentProtocol.EXT_CONTEXT
+     *  sudo and secret requests are (those by [refusal] too, see [SecretGate]): every pairing message
+     *  is refused before it can touch a pairing. */
+    fun allows(name: String): Boolean = !tailnet || name == AgentProtocol.EXT_CONTEXT ||
+        name == SecretProtocol.EXT_HELLO || name == SecretProtocol.EXT_REQUEST
 }

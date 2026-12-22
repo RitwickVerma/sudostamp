@@ -1588,6 +1588,7 @@ class MainActivity : Activity() {
             // Which computer, beyond the name it chose: two boxes may both be called "ubuntu".
             addView(card().apply {
                 addView(field(getString(R.string.approval_from), p.client, mono = true))
+                if (p.tailnet) addView(text(getString(R.string.approval_tailnet), Type.LABEL), matchWrap(top = dp(4)))
                 Hosts.byId(this@MainActivity, p.hostId)?.let { h ->
                     addView(text(getString(R.string.secret_paired_on,
                         android.text.format.DateFormat.getMediumDateFormat(context).format(h.pairedAt)),

@@ -268,7 +268,8 @@ these must hold: the connection arrived on an address the phone holds on a VPN n
 is a tailnet one; the peer is, byte for byte, an address pinned for some computer. Such a connection
 (`Reach`) is told only the keys of the computers that pinned it. A request with any other key is
 refused unprompted and recorded (`NOT_PINNED_TAILNET`), and pairing messages are refused before the
-pairing sees them. Secret requests are refused too. The approval screen says *Over Tailscale*. Away mode, the rate limits, the
+pairing sees them. Secret requests follow the same rule, checked at the hello and again at the
+request; the answer is sealed to that one request, so relays see only ciphertext. The approval screen says *Over Tailscale*. Away mode, the rate limits, the
 60 s window and the signature are the same as on the LAN.
 
 ## Pairing by QR code (1.7, `qr-v1`)

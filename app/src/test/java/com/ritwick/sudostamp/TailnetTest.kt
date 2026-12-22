@@ -125,8 +125,9 @@ class TailnetTest {
     }
 
     @Test
-    fun `no secret is asked for over the tailnet`() {
-        for (m in secretMessages) assertFalse(m, over("100.64.0.10").allows(m))
+    fun `secret requests are looked at over the tailnet`() {
+        // Which computer's is the pin rule's business: SecretGateTest.
+        for (m in secretMessages) assertTrue(m, over("100.64.0.10").allows(m))
     }
 
     @Test

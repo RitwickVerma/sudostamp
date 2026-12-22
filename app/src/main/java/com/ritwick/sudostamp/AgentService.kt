@@ -442,7 +442,7 @@ class AgentService : Service() {
         val reach: Reach,
     ) {
         /** This connection's secret exchange: one hello, at most one request. */
-        val secret = SecretGate()
+        val secret = SecretGate(reach)
     }
 
     private fun handle(s: Socket, l: Listener) {
@@ -563,9 +563,8 @@ class AgentService : Service() {
                 val name = String(r.blob(), Charsets.US_ASCII)
                 if (!conn.reach.allows(name)) {
                     // Before the pairing session sees it: a tailnet peer can neither pair nor
-                    // interrupt a pairing. A secret request is something the person should know of.
+                    // interrupt a pairing.
                     Log.w(TAG, "refusing an extension over the tailnet from $client")
-                    if (name == SecretProtocol.EXT_HELLO) remember(Verdict.REFUSED, Refusal.NOT_PINNED_TAILNET, null, "", client, secret = "")
                     AgentProtocol.writeFrame(out, AgentProtocol.failure())
                     return 0
                 }
@@ -669,7 +668,8 @@ class AgentService : Service() {
             return 0
         }
         val (host, q, t) = (v as SecretGate.Ask.Ok).let { Triple(it.host, it.request, it.t) }
-        limiter.check(host.id)?.let { why ->
+        // The pin again, as stored now: it may have been turned off since the hello.
+        (conn.reach.refusal(Hosts.byId(this, host.id)) ?: limiter.check(host.id))?.let { why ->
             remember(Verdict.REFUSED, why, host.id, host.label, client, secret = "")
             AgentProtocol.writeFrame(out, AgentProtocol.failure())
             return 0
@@ -677,7 +677,7 @@ class AgentService : Service() {
         val p = Approval(
             newRequestId(), Keys.newSigner(Keys.aliasFor(host.id)), ByteArray(0),
             host.id, host.label, host.confirmed, client, System.currentTimeMillis(),
-            context = q.why, secret = Approval.SecretAsk(q.name, t, q.pkR),
+            context = q.why, secret = Approval.SecretAsk(q.name, t, q.pkR), tailnet = conn.reach.tailnet,
         )
         val waitStart = SystemClock.elapsedRealtimeNanos()
         val der = askUser(p)

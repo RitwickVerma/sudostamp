@@ -13,7 +13,7 @@ Versions are the app's `versionName`. The host-side tooling is versioned with th
   ask only in its own name, and it cannot pair. Every request still needs your fingerprint, and the
   approval screen says *Over Tailscale*.
 - *Turn off* in the list of computers stops it at once. To turn it on again, pair again.
-- Secret requests (`sudostamp input`) are not accepted over Tailscale.
+- Secret requests (`sudostamp input`) work over Tailscale too, for a computer you accepted that way.
 - Nothing changes for computers you have already paired, or on your own network.
 
 ## 2.1.0 — 2026-12-17

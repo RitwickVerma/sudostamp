@@ -54,7 +54,7 @@ enum class Refusal(val code: String) {
     BAD_REQUEST("b"),
     /** A secret request from a computer none of whose requests was ever approved. */
     PENDING("p"),
-    /** A pinned tailnet peer asking for what its pin does not cover: another key, or a secret. */
+    /** A pinned tailnet peer asking with a key its pin does not cover. */
     NOT_PINNED_TAILNET("t"),
 }
 
