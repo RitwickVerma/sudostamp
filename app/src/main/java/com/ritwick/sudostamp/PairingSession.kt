@@ -59,6 +59,8 @@ class PairingSession(
         val id: String, val label: String?, val client: String, val hostKey: ByteArray?,
         /** The computer's tailnet addresses, only if the person turned them on. */
         val tailnet: List<InetAddress> = emptyList(),
+        /** With them, the addresses of this phone the computer was given (Tp). */
+        val tailnetOwn: List<InetAddress> = emptyList(),
     )
 
     /** What the screen shows. [code] only in CODE; [label]/[client] once a computer asked. */
@@ -267,7 +269,7 @@ class PairingSession(
         val np = phoneNonce!!
         hostNonce = m.hostNonce.copyOf()
         hostKey = m.hostKey.takeIf { it.isNotEmpty() }?.copyOf()
-        hostTailnet = th
+        hostTailnet = offered(th, tp)
         code = Pairing.codeV4(k.blob, np, m.hostNonce, dialled!!, stable!!, m.hostKey, m.tailnet, tp)
         state = State.CODE
         return Reveal(k.blob.copyOf(), np.copyOf(), dialled!!.copyOf(), stable!!.copyOf(), tp.copyOf())
@@ -320,8 +322,13 @@ class PairingSession(
         if (state != State.CONFIRM) return null
         val from = client ?: return null
         state = State.DONE
-        return Confirmed(key!!.id, label, from, hostKey?.copyOf(), if (tailnetOn) hostTailnet else emptyList())
+        return Confirmed(key!!.id, label, from, hostKey?.copyOf(), if (tailnetOn) hostTailnet else emptyList(),
+            if (tailnetOn) phoneTailnet?.let(Tailnet::decode).orEmpty() else emptyList())
     }
+
+    /** What there is to turn on: the computer's addresses [th], unless this phone was on no tailnet
+     *  ([tp] empty). They would then never be served ([Host.pinnedAt]), so the person is not asked. */
+    private fun offered(th: List<InetAddress>, tp: ByteArray) = if (tp.isEmpty()) emptyList() else th
 
     /** The person says the computer did NOT report the pairing: stop it, throw its key away. */
     @Synchronized
@@ -428,7 +435,7 @@ class PairingSession(
         }
         val np = qrMakeKey(fromClient, connId, m.hostNonce, dialledAt, stableAt, makeKey) ?: return null
         hostKey = m.hostKey.takeIf { it.isNotEmpty() }?.copyOf()
-        hostTailnet = th
+        hostTailnet = offered(th, tp)
         phoneTailnet = tp.copyOf()
         val k = key!!
         return QrReply(k.blob.copyOf(), np.copyOf(), dialledAt.copyOf(), stableAt.copyOf(),

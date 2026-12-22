@@ -76,15 +76,16 @@ object Tailnet {
 
 /**
  * What one admitted connection may do. A LAN connection may do everything it always could. One
- * that came in as a pinned tailnet peer speaks for the computers that pinned exactly that address
- * and for nothing else: it learns only their keys, asks only in their names, and cannot pair.
+ * that came in as a pinned tailnet peer speaks for the computers that pinned exactly that address,
+ * in a pairing where this phone had the address the connection arrived at ([Host.pinnedAt]: both from
+ * the SAME record), and for nothing else: it learns only their keys, asks only in their names, and cannot pair.
  * Pure, and asked per frame with the computers as stored NOW, so turning it off acts at once.
  */
-class Reach(private val way: Net.Way, private val peer: InetAddress) {
+class Reach(private val way: Net.Way, private val peer: InetAddress, private val local: InetAddress? = null) {
 
     val tailnet: Boolean get() = way == Net.Way.TAILNET
 
-    private fun serves(h: Host): Boolean = !tailnet || h.tailnet.any { it.address.contentEquals(peer.address) }
+    private fun serves(h: Host): Boolean = !tailnet || (if (local == null) h.tailnet else h.pinnedAt(local)).any { it.address.contentEquals(peer.address) }
 
     /** The computers whose keys this connection may be told. */
     fun visible(hosts: List<Host>): List<Host> = hosts.filter(::serves)

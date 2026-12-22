@@ -111,9 +111,9 @@ only a request the app makes.
 | A pinned computer asks over the tailnet with another computer's key, or tries to pair | **refused unprompted** — a pin speaks only for the computers that pinned it, and pairing is LAN-only |
 | A man in the middle of the pairing swaps a tailnet address | **caught** — both address sets are inside the pairing transcript: the codes differ, or the QR proof fails |
 | The tailnet's coordination server (Tailscale Inc., or your own headscale), or whoever controls it | **residual:** it can give a pinned address to a node of its own and put prompts on the screen in the name of the computer pinned to it, with no warning about the address. It cannot sign: that still needs your finger, and a signature over its challenge is useless on your computer. Tailscale's Tailnet Lock removes this trust |
-| Another VPN app on the phone | **residual:** Android does not say which app's VPN a network is, so one that gives itself a tailnet address and fakes a pinned peer can put up prompts. You would have to install it and turn it on, in place of Tailscale |
+| Another VPN app on the phone, or Tailscale switched to another account (work, a friend's) | **residual:** Android does not say which app's VPN a network is, nor which tailnet, so a pin counts only on the tailnet address the phone itself had when that computer was paired. That stops the ordinary case: on another account the phone has another address, and a node there with the pinned one is refused unread. Left over: whoever knows both addresses of one pairing and can also give the phone its old one, which a VPN app can always do and whoever runs the other tailnet may be able to. At worst prompts, and that computer's public key; it cannot sign |
 | A device on the phone's Wi-Fi sends packets with a pinned address as the source, to the phone's tailnet address | **residual:** the app sees addresses, not the interface a packet came in on, so whether this is dropped is up to Android. At worst a prompt, as above |
-| A pinned computer gets a new tailnet address | fails closed: password. Pair it again |
+| A pinned computer, or the phone, gets a new tailnet address | fails closed: password. Pair it again |
 | Attacker edits the allowed-keys file | mitigated by root-owned `auth_key_file` (pam_rssh's documented fix) |
 
 ## Non-goals (deliberate YAGNI)
@@ -262,11 +262,14 @@ the pairing it was asked in, and the addresses are kept only if it is on when th
 A QR pairing has no pause to ask in, so one that carries addresses waits for *Finish* on the phone
 (and is thrown away without it). `Tp` is sent whatever the person chooses: it was committed to before
 they could. The list of computers can turn it off without a fingerprint; only pairing again turns it on.
+A phone that is on no tailnet while pairing (`Tp` empty) does not ask: no pin of that pairing could count.
 
 **Who is served** (`Net.admit`, pure). The LAN rule is asked first and is unchanged. Otherwise all of
 these must hold: the connection arrived on an address the phone holds on a VPN network; that address
-is a tailnet one; the peer is, byte for byte, an address pinned for some computer. Such a connection
-(`Reach`) is told only the keys of the computers that pinned it. A request with any other key is
+is a tailnet one; the peer is, byte for byte, an address pinned for some computer; and in **that same
+record** the arrival address is one the phone had when the pins were taken (`Host.tailnetOwn`, the `Tp`
+of the transcript; `Host.pinnedAt`). A record without it has no pins. Such a connection
+(`Reach`) is told only the keys of the computers that pinned it, by the same rule. A request with any other key is
 refused unprompted and recorded (`NOT_PINNED_TAILNET`), and pairing messages are refused before the
 pairing sees them. Secret requests follow the same rule, checked at the hello and again at the
 request; the answer is sealed to that one request, so relays see only ciphertext. The approval screen says *Over Tailscale*. Away mode, the rate limits, the

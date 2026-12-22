@@ -72,7 +72,8 @@ object Net {
      * [allowedPeer] is asked first and is untouched. The one other way in is a PINNED TAILNET PEER,
      * and all of it must hold: the connection arrived on an address the phone holds on a VPN network
      * ([vpn]), that address is a tailnet one, and the peer is, byte for byte, an address pinned for
-     * some paired computer ([pins]). So a VPN's range is never trusted, and a carrier's or a Wi-Fi
+     * some paired computer ([pins]: only of computers paired while the phone had the address [local],
+     * see [Hosts.pins]). So a VPN's range is never trusted, and a carrier's or a Wi-Fi
      * network's own 100.64.0.0/10 is refused: neither is a VPN network.
      *
      * [vpn] and [pins] are asked for only when needed: most connections are the LAN's.

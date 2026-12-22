@@ -722,6 +722,22 @@ class Fuzz(unittest.TestCase):
                 self.assertIsNotNone(code, fault)
                 self.assertFalse(os.path.exists(f), fault)
 
+    def test_a_phone_on_no_tailnet_is_paired_and_the_person_is_told(self):
+        # Such a phone does not ask about the addresses (PairingSession.offered): naming its switch
+        # would send the person looking for something that is not there.
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            for qr, make in ((None, Fuzz.Phone), (self.qr_file(d), Fuzz.QrPhone)):
+                for tp in (b"", None):
+                    ph = make()
+                    if tp is not None:
+                        ph.tp = tp
+                    code, out, err = self.pair_once(ph, typed="" if qr else None, host_key_pub=HOST_PUB.hex(), tailnet=self.TH, qr_secret_file=qr)
+                    self.assertIsNone(code, err)
+                    self.assertTrue(out.startswith("ecdsa-sha2-nistp256 "), out)
+                    self.assertEqual("no Tailscale address right now" in err, tp == b"", err)
+                    self.assertEqual("accept this computer over Tailscale" in err, tp is None, err)
+
     def test_v4_never_falls_back_to_an_older_pairing(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:

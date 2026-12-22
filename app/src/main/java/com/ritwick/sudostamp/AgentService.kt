@@ -170,7 +170,7 @@ class AgentService : Service() {
             val c = pairing.confirm() ?: return false
             val h = c.hostKey?.let { java.util.Base64.getEncoder().encodeToString(it) }
             Hosts.add(ctx, Host(c.id, c.label ?: "a computer", System.currentTimeMillis(), false, c.client, h,
-                tailnet = c.tailnet))
+                tailnet = c.tailnet, tailnetOwn = c.tailnetOwn))
             Log.i(TAG, "pairing: ${c.client} paired as ${c.id} (pending its first approval)")
             return true
         }
@@ -452,13 +452,13 @@ class AgentService : Service() {
         // tailnet address the person pinned for a computer (Net.admit). So neither the internet, a
         // carrier's network nor anything else on a VPN can post an approval prompt.
         val way = Net.admit(s.localAddress, s.inetAddress, Net.lanPrefixes(this), debuggable(this),
-            { Net.vpnPrefixes(this) }, { Hosts.pins(Hosts.all(this)) })
+            { Net.vpnPrefixes(this) }, { Hosts.pins(Hosts.all(this), s.localAddress) })
         if (way == null) {
             Log.w(TAG, "refusing $client: not on this phone's Wi-Fi or Ethernet subnet, nor pinned")
             remember(Verdict.REFUSED, Refusal.OUTSIDE_LAN, null, "", client)
             return
         }
-        val conn = Conn(connections.incrementAndGet(), client, s.localAddress, s.localPort, Reach(way, s.inetAddress))
+        val conn = Conn(connections.incrementAndGet(), client, s.localAddress, s.localPort, Reach(way, s.inetAddress, s.localAddress))
         val out = s.getOutputStream()
         val input = DeadlineInput(
             s, s.getInputStream(), SystemClock.elapsedRealtimeNanos() + CONNECTION_BUDGET_MS * 1_000_000

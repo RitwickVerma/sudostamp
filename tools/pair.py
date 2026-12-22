@@ -233,6 +233,8 @@ def older_phone():
     say("  `sudostamp input`.")
 
 
+NO_TP = ("  The phone has no Tailscale address right now, so it is paired for this network only. To approve "
+         "away from home too, connect Tailscale on the phone and pair again.")
 NO_V4 = ("the phone refused to pair with tailnet addresses. If its app is up to date, check its screen "
          "(for a 6-digit code: tap 'Pair a computer' first), then start again. An older app cannot do "
          "this: update it, or pair without --tailnet-self. NOTHING was pinned.")
@@ -552,7 +554,8 @@ def pair_code(a):
     say("")
     say("  Codes match. On the phone, tap 'Yes, it said paired' to finish.")
     if v4:
-        say("  (To approve away from home too, first turn on 'Also accept this computer over Tailscale'.)")
+        say("  (To approve away from home too, first turn on 'Also accept this computer over Tailscale'.)"
+            if theirs else NO_TP)
     if not wait_listed(a.phone, key, CONFIRM_S, attested=not isinstance(chain, str)):
         sys.exit("the phone did not list this computer's key: it was not confirmed there -- NOT pinned.")
     return key, np_, dialled, stable, chain, theirs
@@ -651,9 +654,10 @@ def pair_qr(a, secret):
         ag.close()
     if a.tailnet:
         # The phone now asks about the addresses this computer offered, and lists the key once the
-        # person has answered (PairingSession.qrAsksPerson).
+        # person has answered (PairingSession.qrAsksPerson). With none of its own it does not ask.
         say("")
-        say("  Found your phone. On it, choose whether to accept this computer over Tailscale, then tap Finish.")
+        say("  Found your phone. On it, choose whether to accept this computer over Tailscale, then tap Finish."
+            if theirs else NO_TP)
         if not wait_listed(a.phone, key, CONFIRM_S, attested=not isinstance(chain, str)):
             sys.exit("the phone did not list this computer's key: the pairing was not finished there -- NOT pinned.")
     return key, np_, dialled, stable, chain, theirs

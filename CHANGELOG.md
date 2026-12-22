@@ -12,6 +12,8 @@ Versions are the app's `versionName`. The host-side tooling is versioned with th
 - Only that computer's exact addresses are accepted, never the whole tailnet. Over Tailscale it can
   ask only in its own name, and it cannot pair. Every request still needs your fingerprint, and the
   approval screen says *Over Tailscale*.
+- It counts only on the Tailscale account the phone used when pairing: be connected to it while you
+  pair, and pair again if the phone's Tailscale address changes.
 - *Turn off* in the list of computers stops it at once. To turn it on again, pair again.
 - Secret requests (`sudostamp input`) work over Tailscale too, for a computer you accepted that way.
 - Nothing changes for computers you have already paired, or on your own network.

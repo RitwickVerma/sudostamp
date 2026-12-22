@@ -88,18 +88,19 @@ class TailnetTest {
 
     // ------------------------------------------------------------- what a connection may do
 
-    private val a = Host("aaaaaaaaaaaaaaaa", "a", 1L, true, "192.0.2.1", tailnet = listOf(ip("100.64.0.10")))
-    private val b = Host("bbbbbbbbbbbbbbbb", "b", 1L, true, "192.0.2.2", tailnet = listOf(ip("100.64.0.11"), ip("fd7a:115c:a1e0::10")))
+    private val own = listOf(ip("100.64.0.20"), ip("fd7a:115c:a1e0::20"))
+    private val a = Host("aaaaaaaaaaaaaaaa", "a", 1L, true, "192.0.2.1", tailnet = listOf(ip("100.64.0.10")), tailnetOwn = own)
+    private val b = Host("bbbbbbbbbbbbbbbb", "b", 1L, true, "192.0.2.2", tailnet = listOf(ip("100.64.0.11"), ip("fd7a:115c:a1e0::10")), tailnetOwn = own)
     private val lanOnly = Host("cccccccccccccccc", "c", 1L, true, "192.0.2.3")
     private val all = listOf(a, b, lanOnly)
-    private fun over(peer: String) = Reach(Net.Way.TAILNET, ip(peer))
-    private val lan = Reach(Net.Way.LAN, ip("192.168.1.7"))
+    private fun over(peer: String, local: String = "100.64.0.20") = Reach(Net.Way.TAILNET, ip(peer), ip(local))
+    private val lan = Reach(Net.Way.LAN, ip("192.168.1.7"), ip("192.168.1.20"))
 
     @Test
     fun `a tailnet peer is told only the keys of the computers that pinned it`() {
         assertEquals(listOf(a), over("100.64.0.10").visible(all))
         assertEquals(listOf(b), over("fd7a:115c:a1e0::10").visible(all))
-        val twin = lanOnly.copy(tailnet = a.tailnet)
+        val twin = lanOnly.copy(tailnet = a.tailnet, tailnetOwn = own)
         assertEquals("two computers' entries, one address", listOf(a, twin), over("100.64.0.10").visible(listOf(a, b, twin)))
         assertEquals("the LAN sees all, as before", all, lan.visible(all))
     }
@@ -110,6 +111,27 @@ class TailnetTest {
         for (other in listOf(b, lanOnly, null)) assertEquals(Refusal.NOT_PINNED_TAILNET, over("100.64.0.10").refusal(other))
         assertEquals("turned off since", Refusal.NOT_PINNED_TAILNET, over("100.64.0.10").refusal(Hosts.unpinned(all, a.id).first()))
         for (any in listOf(a, b, lanOnly, null)) assertNull(lan.refusal(any))
+    }
+
+    @Test
+    fun `the peer and the phone's own address must be from the same pairing`() {
+        // The phone's Tailscale app switched to another account, where it is .30 and someone else
+        // was given the address pinned for a; one computer was paired there.
+        val elsewhere = lanOnly.copy(tailnet = listOf(ip("100.64.0.12")), tailnetOwn = listOf(ip("100.64.0.30")))
+        val hosts = listOf(a, b, elsewhere)
+        val switched = over("100.64.0.10", "100.64.0.30")
+        assertEquals(emptyList<Host>(), switched.visible(hosts))
+        for (h in hosts) assertEquals(Refusal.NOT_PINNED_TAILNET, switched.refusal(h))
+        assertEquals("its own computer there", listOf(elsewhere), over("100.64.0.12", "100.64.0.30").visible(hosts))
+        // The same address pinned on both: only the record of the tailnet in use.
+        val twin = elsewhere.copy(tailnet = a.tailnet)
+        assertEquals(listOf(twin), switched.visible(listOf(a, twin)))
+        assertEquals(listOf(a), over("100.64.0.10").visible(listOf(a, twin)))
+        // And the whole way in: not even admitted.
+        fun admit(local: String, peer: String) = Net.admit(ip(local), ip(peer), emptyList(), false,
+            { listOf(Net.Prefix(ip(local), 32)) }, { Hosts.pins(hosts, ip(local)) })
+        assertEquals(Net.Way.TAILNET, admit("100.64.0.20", "100.64.0.10"))
+        assertNull(admit("100.64.0.30", "100.64.0.10"))
     }
 
     private val pairingMessages = listOf(Pairing.EXT_COMMIT, Pairing.EXT_COMMIT_V1, Pairing.EXT_COMMIT_V4, Pairing.EXT_REVEAL,

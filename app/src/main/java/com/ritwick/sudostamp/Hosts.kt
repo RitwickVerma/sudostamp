@@ -40,7 +40,19 @@ data class Host(
     /** Its tailnet addresses, pinned at pairing and only if the person turned that on: the only
      *  addresses it is served from over a VPN ([Net.admit]). Empty for none. */
     val tailnet: List<InetAddress> = emptyList(),
+    /** This phone's OWN tailnet addresses in that same pairing: the only ones the pins above count
+     *  on ([pinnedAt]). Empty means no pin counts. */
+    val tailnetOwn: List<InetAddress> = emptyList(),
 ) {
+    /**
+     * The pins that count for a connection that arrived at this phone's address [local]: all of them
+     * when it is the address the phone had when this computer was paired, otherwise none. The Tailscale
+     * app can be switched to another account, whose administrator hands out the same range: there the
+     * pinned address is some other node, and the phone normally has another address of its own.
+     */
+    fun pinnedAt(local: InetAddress): List<InetAddress> =
+        if (tailnetOwn.any { it.address.contentEquals(local.address) }) tailnet else emptyList()
+
     /** [hostKey] as bytes, or null when there is none or it is not a P-256 point. */
     fun hostKeyBytes(): ByteArray? = hostKey?.let { k ->
         runCatching { Base64.getDecoder().decode(k).also { Hpke.publicKey(it) } }.getOrNull()
@@ -100,15 +112,15 @@ object Hosts {
 
     private fun pinned(h: Host, client: String) = h.tailnet.any { Net.peerText(it) == client }
 
-    /** Every pinned tailnet address, of any computer. */
-    fun pins(list: List<Host>): List<InetAddress> = list.flatMap { it.tailnet }
+    /** Every pinned tailnet address, of any computer, that counts at this phone's address [local]. */
+    fun pins(list: List<Host>, local: InetAddress): List<InetAddress> = list.flatMap { it.pinnedAt(local) }
 
     /** Stops serving [id] over the tailnet. Only pairing again can turn it back on. */
     @Synchronized
     fun unpin(ctx: Context, id: String) = save(ctx, unpinned(all(ctx), id))
 
     fun unpinned(list: List<Host>, id: String): List<Host> =
-        list.map { if (it.id == id) it.copy(tailnet = emptyList()) else it }
+        list.map { if (it.id == id) it.copy(tailnet = emptyList(), tailnetOwn = emptyList()) else it }
 
     /**
      * Null when a request in [h]'s name from [client] comes from an address that computer is
@@ -166,24 +178,35 @@ object Hosts {
             h.id, h.pairedAt.toString(), if (h.confirmed) "1" else "0",
             b64e.encodeToString(h.label.toByteArray()), b64e.encodeToString(h.pairedFrom.toByteArray()),
         ).plus(
-            if (h.seenFrom.isEmpty() && h.tailnet.isEmpty()) listOfNotNull(h.hostKey)
+            if (h.seenFrom.isEmpty() && !tailnet(h)) listOfNotNull(h.hostKey)
             else listOf(h.hostKey ?: "", b64e.encodeToString(h.seenFrom.toByteArray()))
         ).plus(
-            if (h.tailnet.isEmpty()) emptyList() else listOf(b64e.encodeToString(Tailnet.encode(h.tailnet)))
+            if (!tailnet(h)) emptyList() else listOf(h.tailnet, h.tailnetOwn).map { b64e.encodeToString(Tailnet.encode(it)) }
         ).joinToString("\t")
     }
 
+    /** One without the other serves nobody, so it is not kept. */
+    private fun tailnet(h: Host) = h.tailnet.isNotEmpty() && h.tailnetOwn.isNotEmpty()
+
+    /** Field [i] as tailnet addresses; absent or damaged is none. */
+    private fun addresses(f: List<String>, i: Int): List<InetAddress> =
+        f.getOrNull(i)?.let { t -> runCatching { Tailnet.decode(b64d.decode(t)) }.getOrNull() } ?: emptyList()
+
     /** Lines that do not parse are skipped: a damaged entry must not take the others with it.
      *  Five fields (paired before 2.0, or without a host key), six (the host key, Base64), seven
-     *  (the host key or empty, then the last approved address, Base64, or empty) or eight (then the
-     *  pinned tailnet addresses, [Tailnet.encode]d, Base64). Damaged pins are no pins. */
+     *  (the host key or empty, then the last approved address, Base64, or empty) or nine (then the
+     *  pinned tailnet addresses and this phone's own from that pairing, each [Tailnet.encode]d,
+     *  Base64). Pins that are damaged, or without the phone's own addresses (eight fields: only
+     *  builds from before the release wrote those), are no pins. */
     fun decode(s: String): List<Host> = s.lineSequence().mapNotNull { line ->
         val f = line.split('\t')
-        if (f.size !in 5..8 || !validId(f[0])) return@mapNotNull null
+        if (f.size !in 5..9 || !validId(f[0])) return@mapNotNull null
         runCatching {
+            val pins = addresses(f, 7); val own = addresses(f, 8)
+            val both = pins.isNotEmpty() && own.isNotEmpty()
             Host(f[0], String(b64d.decode(f[3])), f[1].toLong(), f[2] == "1", String(b64d.decode(f[4])),
                 f.getOrNull(5)?.takeIf { it.isNotEmpty() }, f.getOrNull(6)?.let { String(b64d.decode(it)) } ?: "",
-                f.getOrNull(7)?.let { t -> runCatching { Tailnet.decode(b64d.decode(t)) }.getOrNull() } ?: emptyList())
+                if (both) pins else emptyList(), if (both) own else emptyList())
         }.getOrNull()
     }.toList()
 

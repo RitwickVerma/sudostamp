@@ -228,6 +228,39 @@ class PairingV4Test {
     }
 
     @Test
+    fun `this phone's own addresses are kept with the computer's, or neither is`() {
+        val own = listOf(ip("100.64.0.20"), ip("fd7a:115c:a1e0::20"))
+        val on = codeShown()
+        on.acceptTailnet(on.tailnetTicket()!!)
+        on.done("192.0.2.2", nh)!!
+        assertEquals(own, on.confirm()!!.tailnetOwn)
+        val off = codeShown()
+        off.done("192.0.2.2", nh)!!
+        assertEquals(emptyList<InetAddress>(), off.confirm()!!.tailnetOwn)
+
+        val qr = qrArmed()
+        qr.qr()!!
+        qr.qrFinish()!!
+        qr.acceptTailnet(qr.tailnetTicket()!!)
+        assertEquals(own, qr.confirm()!!.tailnetOwn)
+    }
+
+    @Test
+    fun `a phone on no tailnet does not ask about addresses it could never serve`() {
+        val p = committed(tp = none)
+        p.revealV4("192.0.2.2", 1, msg())!!
+        assertNull(p.tailnetTicket())
+        assertEquals(emptyList<InetAddress>(), p.view().tailnet)
+        assertEquals("the code still covers what was sent", Pairing.codeV4(key, np, nh, dialled, stable, h, th, none), p.view().code)
+
+        val q = qrArmed()
+        q.qr(tp = none)!!
+        assertFalse(q.qrAsksPerson())
+        assertNotNull(q.qrFinish())
+        assertEquals(PairingSession.State.DONE, q.view().state)
+    }
+
+    @Test
     fun `with no addresses offered there is nothing to turn on`() {
         val p = codeShown(th = none)
         assertNull(p.tailnetTicket())
@@ -242,7 +275,7 @@ class PairingV4Test {
 
     private fun qrArmed() = session().apply { armQr(secret, "box") }
     private fun PairingSession.qr(conn: Long = 1, th: ByteArray = this@PairingV4Test.th, h: ByteArray = this@PairingV4Test.h,
-                                  sent: ByteArray = th, n: ByteArray = nh): PairingSession.QrReply? {
+                                  sent: ByteArray = th, n: ByteArray = nh, tp: ByteArray = this@PairingV4Test.tp): PairingSession.QrReply? {
         val c = qrHello(conn, Pairing.qrHello(secret), nq)!!.connNonce
         return qrCommitV4("192.0.2.2", conn, Pairing.QrCommitV4(n, h, sent, Pairing.qrCommitMacV4(secret, n, c, dialled, h, th)),
             dialled, stable, tp, newKey)
