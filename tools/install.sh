@@ -17,6 +17,10 @@
 #   tools/install.sh ask --why "..." --script fix.sh   # for agents: run one script as root, approved
 #                                            # on the phone (tools/ask.py, docs/AGENTS-SUDO.md)
 #
+# TAILNET (Linux only, optional): the phone at a second address, tried when the LAN one is dead.
+#   sudo tools/install.sh setup --tailnet    # pair, and exchange both sides' Tailscale addresses
+#   ... {stage|test|apply} --phone $P --tailnet-phone 100.64.0.10:7777   # the same, by hand
+#
 # Options: --fingerprint SHA256:... skips the interactive fingerprint check (the app's "Copy
 # setup command" fills it in); --allow-rustup pre-approves a throwaway Rust toolchain when
 # the distribution's is too old to build pam_rssh (see build_pam_rssh). The same settings
@@ -71,6 +75,12 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/homebrew/
 export PATH
 
 PHONE_ADDR="${SUDOSTAMP_PHONE:-}"
+# The phone's second address, on the tailnet: --tailnet-phone, or what `setup --tailnet` learned.
+TAILNET_ADDR=""
+TAILNET_GIVEN=0
+# setup --tailnet, and this computer's own tailnet addresses (a[,b]) for pair.py.
+TAILNET=0
+TAILNET_SELF=""
 # Whose key is pinned: SUDOSTAMP_USER, else the user who ran sudo, else (for a plain
 # `status`) whoever is running this.
 TARGET_USER="${SUDOSTAMP_USER:-${SUDO_USER:-}}"
@@ -103,6 +113,20 @@ GATE_CONTROL='[success=ignore ignore=ignore default=1]'
 # ignore do not count, and any failure is ignored too. It only tells the desktop that the phone
 # path did not authenticate (docs/DESKTOP.md).
 AFTER_CONTROL='[success=ignore ignore=ignore default=ignore]'
+# The LAN pam_rssh line, when a tailnet line follows. It is `sufficient` with one difference: a failure
+# does not just carry on, it jumps over the next two lines (the tailnet's probe and pam_rssh). The phone
+# HAS been asked by then, and a Deny, or a minute of silence, must not make it ring again over the
+# other path. `default` covers every other result too: any doubt means the
+# password, never a second prompt. In libpam (_pam_dispatch_aux) a jump taken while
+# authenticating leaves the stack's result alone, exactly like `ignore`: it neither fails the stack
+# (`die`/`bad` would, and the password below could not save it) nor counts for it (`ok` would). Only
+# in pam_setcred does a jump count as `ok`, and there pam_rssh always answers success.
+# Fewer than two lines after this one would be a "bad jump" that fails the stack: block_lines writes three.
+LAN_FIRST_CONTROL='[success=done new_authtok_reqd=done default=2]'
+# How the 4 s a dead phone may cost is shared: a phone on this LAN answers in milliseconds, the first
+# packet through a tailnet can need a relay. The sum must stay 4.
+LAN_BUDGET=1.5
+TAILNET_BUDGET=2.5
 # How long the LOCAL sensor waits for a finger. Only ever paid at the desk: the gate skips
 # pam_fprintd on remote (SSH/mosh) sessions.
 FPRINT_TIMEOUT=15
@@ -404,15 +428,76 @@ need_phone() {
     echo "--phone must be an address and port, e.g. 192.168.1.50:7777 or [fd00::1]:7777" >&2; exit 2
   }
 }
-# The phone address in the current SudoStamp block, if it is a usable one; nothing otherwise.
+# Is $1 (address:port) also inside the ranges Tailscale gives out? The second address is only ever a
+# tailnet one: there the address is bound to one node's key, on any other network it is anybody's.
+tailnet_valid() {
+  phone_valid "$1" && python3 -I - "$1" <<'PY'
+import ipaddress, sys
+ip = ipaddress.ip_address(sys.argv[1].rpartition(":")[0].strip("[]"))
+nets = [ipaddress.ip_network(n) for n in ("100.64.0.0/10", "fd7a:115c:a1e0::/48")]
+sys.exit(0 if any(ip.version == n.version and ip in n for n in nets) else 1)
+PY
+}
+# Wrong usage: said on stderr, kept for --json's final event, exit 2.
+usage_die() { LAST_BAD="$1"; echo "$1" >&2; exit 2; }
+need_tailnet_os() {
+  linux_pam || usage_die "The tailnet address needs Linux: PAM here (OpenPAM) cannot skip a line, so a phone that is not there could not be skipped, and one that denied would be asked again. Nothing was changed."
+}
+# --tailnet-phone, when given: only on Linux-PAM, only a tailnet address.
+need_tailnet_phone() {
+  [ "$TAILNET_GIVEN" = 1 ] || [ -n "$TAILNET_ADDR" ] || return 0
+  need_tailnet_os
+  tailnet_valid "$TAILNET_ADDR" || \
+    usage_die "--tailnet-phone must be a Tailscale address and port, e.g. 100.64.0.10:7777 or [fd7a:115c:a1e0::10]:7777 (inside 100.64.0.0/10 or fd7a:115c:a1e0::/48)"
+}
+# This computer's own tailnet addresses into TAILNET_SELF (IPv4 first), for pair.py. Either family may
+# be missing; both missing, or anything outside the ranges, stops here, before the phone is involved.
+read_tailnet_self() {
+  local v4 v6
+  command -v tailscale >/dev/null 2>&1 || usage_die "setup --tailnet: tailscale is not installed on this computer"
+  v4="$(timeout 10 tailscale ip -4 2>/dev/null)" || v4=""
+  v6="$(timeout 10 tailscale ip -6 2>/dev/null)" || v6=""
+  [ -n "$v4$v6" ] || usage_die "setup --tailnet: this computer has no Tailscale address. Is it logged in? (tailscale up)"
+  TAILNET_SELF="$(python3 -I - "$v4" "$v6" <<'PY'
+import ipaddress, sys
+try:
+    v4, v6 = sys.argv[1:3]                       # one address each, or nothing
+    out = []
+    if v4:
+        out.append(ipaddress.IPv4Address(v4))
+    if v6:
+        out.append(ipaddress.IPv6Address(v6))
+    for ip, net in ((i, "100.64.0.0/10" if i.version == 4 else "fd7a:115c:a1e0::/48") for i in out):
+        if ip not in ipaddress.ip_network(net):
+            raise ValueError
+except ValueError:
+    sys.exit(1)
+print(",".join(str(i) for i in out))
+PY
+)" || usage_die "setup --tailnet: 'tailscale ip' did not print one address in Tailscale's ranges (100.64.0.0/10, fd7a:115c:a1e0::/48)"
+}
+
+# The addresses on the pam_rssh lines of $1's SudoStamp block, one per line: the LAN's, then the
+# tailnet's when there is one.
+block_addrs() {
+  awk -v b="$BEGIN_MARK" -v e="$END_MARK" '$0==b{i=1} i{print} $0==e{i=0}' "$1" |
+    sed -n 's/.*ssh_agent_addr=\([^ ]*\).*/\1/p'
+}
+# The phone's LAN address in the current block, if it is a usable one; nothing otherwise.
 phone_in_block() {
   local target addr
   target="$(pam_target)"
   has_block "$target" || return 0
-  addr="$(awk -v b="$BEGIN_MARK" -v e="$END_MARK" '$0==b{i=1} i{print} $0==e{i=0}' "$target" |
-    sed -n 's/.*ssh_agent_addr=\([^ ]*\).*/\1/p' | head -1)"
+  addr="$(block_addrs "$target" | sed -n 1p)"
   phone_valid "$addr" && printf '%s\n' "$addr"
   return 0
+}
+# The tailnet address in the current block AS WRITTEN, or nothing: need_tailnet_phone refuses a bad one,
+# rather than an update quietly dropping it.
+tailnet_in_block() {
+  local target; target="$(pam_target)"
+  has_block "$target" || return 0
+  block_addrs "$target" | sed -n 2p
 }
 need_user() {
   if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = root ] || ! id "$TARGET_USER" >/dev/null 2>&1; then
@@ -777,20 +862,36 @@ warn_targetpw() {
 #   probe  phone not answering with this user's key within seconds? then skip pam_rssh
 #   phone  pam_rssh, sufficient
 #   after  (Linux-PAM) tell the desktop the phone did not authenticate; its result never counts
+# With a tailnet address (Linux-PAM only) probe and phone come twice, so that at most ONE path asks:
+#   probe  LAN, 1.5 s: not there? then skip the next line
+#   phone  LAN: yes = done; asked and not approved = jump over the next TWO lines (LAN_FIRST_CONTROL)
+#   probe  tailnet, 2.5 s: not there? then skip the next line
+#   phone  tailnet, sufficient
+#   after  once, as above
 # Nothing here can grant anything by itself: only pam_fprintd and pam_rssh say yes, and both
 # are `sufficient` -- on failure the stack below (the password) decides, untouched. OpenPAM has
 # no skipping syntax, so there it is the phone line alone.
+rssh_line() {   # control, module, address
+  printf 'auth       %s   %s ssh_agent_addr=%s auth_key_file=%s/${user}.keys cue cue_prompt=SudoStamp-approve-on-your-phone-(up-to-60s)\n' \
+    "$1" "$2" "$3" "$KEYDIR"
+}
 block_lines() {
   local mod; mod="$(module_ref)" || die "pam_rssh is not installed -- run 'stage' first"
   if linux_pam && has_fprintd; then
     printf 'auth       %s  pam_exec.so quiet %s\n' "$GATE_CONTROL" "$GATE"
     printf 'auth       sufficient   pam_fprintd.so timeout=%s max-tries=1\n' "$FPRINT_TIMEOUT"
   fi
-  if linux_pam; then
-    printf 'auth       %s  pam_exec.so quiet %s phone=%s keys=%s\n' "$GATE_CONTROL" "$PROBE" "$PHONE_ADDR" "$KEYDIR"
+  if [ -n "$TAILNET_ADDR" ] && linux_pam; then
+    printf 'auth       %s  pam_exec.so quiet %s first phone=%s keys=%s budget=%s\n' "$GATE_CONTROL" "$PROBE" "$PHONE_ADDR" "$KEYDIR" "$LAN_BUDGET"
+    rssh_line "$LAN_FIRST_CONTROL" "$mod" "$PHONE_ADDR"
+    printf 'auth       %s  pam_exec.so quiet %s phone=%s keys=%s budget=%s\n' "$GATE_CONTROL" "$PROBE" "$TAILNET_ADDR" "$KEYDIR" "$TAILNET_BUDGET"
+    rssh_line sufficient "$mod" "$TAILNET_ADDR"
+  else
+    if linux_pam; then
+      printf 'auth       %s  pam_exec.so quiet %s phone=%s keys=%s\n' "$GATE_CONTROL" "$PROBE" "$PHONE_ADDR" "$KEYDIR"
+    fi
+    rssh_line sufficient "$mod" "$PHONE_ADDR"
   fi
-  printf 'auth       sufficient   %s ssh_agent_addr=%s auth_key_file=%s/${user}.keys cue cue_prompt=SudoStamp-approve-on-your-phone-(up-to-60s)\n' \
-    "$mod" "$PHONE_ADDR" "$KEYDIR"
   if linux_pam; then
     printf 'auth       %s  pam_exec.so quiet %s after phone=%s keys=%s\n' "$AFTER_CONTROL" "$PROBE" "$PHONE_ADDR" "$KEYDIR"
   fi
@@ -927,6 +1028,7 @@ acquire_key() {
     # --json: pair.py asks its question on fd 3 (the real stdout; its own stdout is the key
     # line captured here) and leaves the reason it failed in a file for the final event.
     [ "$JSON" = 0 ] || extra+=(--json-fd 3 --fail-out "$(root_tmp)/pair-fail")
+    [ "$TAILNET" = 0 ] || extra+=(--tailnet-self "$TAILNET_SELF" --tailnet-out "$(root_tmp)/tailnet")
     [ "$QR" = 0 ] || extra+=(--qr-secret-file "$ROOT_TMP/qr-secret")
     local hk; hk="$(host_key)" && extra+=(--host-key-pub "$hk")
     key="$(python3 -I "$HERE/pair.py" pair --phone "$PHONE_ADDR" --label "$(hostname 2>/dev/null || uname -n)" \
@@ -961,6 +1063,26 @@ adopt_paired_addr() {
   [ -s "$f" ] || return 0
   PHONE_ADDR="$(head -1 "$f")"
   need_phone
+  rm -f "$f"
+}
+
+# setup --tailnet, after pairing: the phone's own tailnet address, as it vouched for it inside the
+# pairing (pair.py --tailnet-out: one per line, the preferred first; empty when it has none now).
+# Checked again before it can go into a PAM line.
+adopt_tailnet_addr() {
+  local f="$ROOT_TMP/tailnet" text
+  [ "$TAILNET" = 1 ] || return 0
+  if [ -s "$f" ]; then
+    TAILNET_ADDR="$(head -1 "$f")"
+    tailnet_valid "$TAILNET_ADDR" || die "pairing gave a tailnet address that is not one; nothing on this computer was changed"
+    text="Away from this network the phone will be reached over Tailscale, at $TAILNET_ADDR"
+    ok "$text"
+  else
+    text="LAN only: the phone's Tailscale was off while pairing, so it gave no tailnet address. To reach it away from home, turn Tailscale on on the phone and run setup --tailnet again."
+    warn "$text"
+  fi
+  # A step of its own, already finished: any version of the desktop app shows it.
+  jstep tailnet ok "$text"
   rm -f "$f"
 }
 
@@ -1101,6 +1223,13 @@ do_apply() {
 
 cmd_setup() {
   need_root setup; need_platform; need_user
+  if [ "$TAILNET" = 1 ]; then
+    need_tailnet_os
+    # The addresses travel inside the pairing; a key given on the command line has no pairing.
+    [ -z "${SUDOSTAMP_KEY:-}${SUDOSTAMP_FINGERPRINT:-}" ] || \
+      usage_die "setup --tailnet needs pairing: it cannot be used with --key or --fingerprint"
+    command -v tailscale >/dev/null 2>&1 || usage_die "setup --tailnet: tailscale is not installed on this computer"
+  fi
   root_tmp >/dev/null
   if [ "$QR" = 1 ]; then
     # FIRST, before anything can touch stdin (base_deps runs package managers, whose scripts
@@ -1118,6 +1247,7 @@ cmd_setup() {
     # Nobody to ask which phone: the caller (the desktop app) lists them first.
     LAST_BAD="setup --json needs --phone <address>:7777"; echo "$LAST_BAD" >&2; exit 2
   fi
+  [ "$TAILNET" = 0 ] || read_tailnet_self
   [ -n "$PHONE_ADDR" ] || find_phone
   need_phone
 
@@ -1135,6 +1265,7 @@ cmd_setup() {
   adopt_paired_addr
   ok "the phone will be reached at $PHONE_ADDR"
   jstep pairing ok "Paired: the phone will be reached at $PHONE_ADDR"
+  adopt_tailnet_addr
 
   say
   say "2/4  Installing pam_rssh"
@@ -1171,8 +1302,11 @@ cmd_setup() {
 
 # ---------------------------------------------------- stage / test / apply (scripts)
 
+# The options that name this phone again: --phone, and --tailnet-phone when there is one.
+phone_args() { printf '%s' "--phone $PHONE_ADDR${TAILNET_ADDR:+ --tailnet-phone $TAILNET_ADDR}"; }
+
 cmd_stage() {
-  need_root stage; need_platform; need_phone; need_user
+  need_root stage; need_platform; need_phone; need_tailnet_phone; need_user
   say "=== stage: pam_rssh + pinned key ($FAMILY). No PAM changes. ==="
   base_deps || die "could not install base dependencies (python3, ssh-keygen, git)"
   # The key first: a wrong phone or an impostor is refused before minutes of building.
@@ -1185,24 +1319,28 @@ cmd_stage() {
   warn_targetpw
   pin_key "$key"
   say
-  say "Next: sudo $PROG test --phone $PHONE_ADDR"
+  say "Next: sudo $PROG test $(phone_args)"
 }
 
 cmd_test() {
-  need_root test; need_platform; need_phone; need_user
+  need_root test; need_platform; need_phone; need_tailnet_phone; need_user
   [ -f "$KEYFILE" ] || die "no pinned key -- run 'stage' first"
   install_helpers
   say "=== test: a scratch PAM service. $(pam_target) is NOT touched. ==="
   run_test || exit 1
   say
-  say "Next: sudo $PROG apply --phone $PHONE_ADDR   (keep a root shell open while you do)"
+  say "Next: sudo $PROG apply $(phone_args)   (keep a root shell open while you do)"
 }
 
 cmd_apply() {
   # Updating an existing block: its phone, unless told otherwise (an older version's block is
   # what `status` and `doctor` send people here for, and they should not have to dig it out).
-  [ -n "$PHONE_ADDR" ] || PHONE_ADDR="$(phone_in_block)"
-  need_root apply; need_platform; need_phone; need_user
+  # Its tailnet address goes with it: only naming the phone anew (--phone alone) drops that.
+  if [ -z "$PHONE_ADDR" ]; then
+    PHONE_ADDR="$(phone_in_block)"
+    [ "$TAILNET_GIVEN" = 1 ] || TAILNET_ADDR="$(tailnet_in_block)"
+  fi
+  need_root apply; need_platform; need_phone; need_tailnet_phone; need_user
   [ -f "$KEYFILE" ] || die "no pinned key -- run 'stage' first"
   find_pam_rssh >/dev/null || die "pam_rssh is not installed -- run 'stage' first"
   # An install from 1.4 or earlier has no timeouts: build the patched module now, without pairing again.
@@ -1499,6 +1637,8 @@ except Exception:
     sys.exit(1)
 PY
 }
+# Does the phone at $1 offer the target user's pinned key? The probe's own check, from this installer.
+phone_offers() { PAM_USER="$TARGET_USER" sh "$HERE/sudostamp-probe.sh" check "phone=$1" "keys=$KEYDIR"; }
 # A helper script: present, root-owned, identical to this installer's copy ($3 = its name in
 # tools/; $1 = the check's id, helper-<name>).
 doctor_helper() {
@@ -1515,7 +1655,7 @@ doctor_helper() {
 }
 
 cmd_doctor() {
-  local target block expected mod st addr="" found newaddr facts user_ok=1 gate_expected=0
+  local target block expected mod st addr="" taddr="" pargs="--phone <phone-ip>:7777" tset="" found newaddr facts user_ok=1 gate_expected=0
   target="$(pam_target)"
   [ "$JSON" = 1 ] || say "=== doctor: read-only, changes nothing ==="
 
@@ -1541,21 +1681,27 @@ cmd_doctor() {
         "edit $target: keep exactly one '# >>> SudoStamp >>>' ... '# <<< SudoStamp <<<' pair, or delete both; backups are in $(backup_dir). Then: sudo $PROG setup"
     else
       block="$(awk -v b="$BEGIN_MARK" -v e="$END_MARK" '$0==b{i=1} i{print} $0==e{i=0}' "$target")"
-      addr="$(printf '%s\n' "$block" | sed -n 's/.*ssh_agent_addr=\([^ ]*\).*/\1/p' | head -1)"
+      addr="$(block_addrs "$target" | sed -n 1p)"
+      taddr="$(block_addrs "$target" | sed -n 2p)"
       if [ -z "$addr" ] || ! phone_valid "$addr"; then
         d_bad pam-block "PAM block: no usable phone address in the pam_rssh line" "sudo $PROG apply --phone <phone-ip>:7777"
         addr=""
       fi
+      if [ -n "$taddr" ] && ! tailnet_valid "$taddr"; then
+        d_bad pam-block "PAM block: the second pam_rssh line's address is not a tailnet address (100.64.0.0/10 or fd7a:115c:a1e0::/48)" "sudo $PROG apply --phone ${addr:-<phone-ip>:7777}   (LAN only; setup --tailnet to have both)"
+        taddr=""
+      fi
+      pargs="--phone ${addr:-<phone-ip>:7777}${taddr:+ --tailnet-phone $taddr}"
       # What THIS installer would write for that phone on this machine.
-      expected="$( (PHONE_ADDR="$addr"; block) 2>/dev/null )" || expected=""
+      expected="$( (PHONE_ADDR="$addr"; TAILNET_ADDR="$taddr"; block) 2>/dev/null )" || expected=""
       if printf '%s\n' "$block" | grep -qF "$OLD_GATE_CONTROL"; then
-        d_warn pam-block "PAM block: written by an older version (its gate counts as success)" "sudo $PROG apply --phone ${addr:-<phone-ip>:7777}"
+        d_warn pam-block "PAM block: written by an older version (its gate counts as success)" "sudo $PROG apply $pargs"
       elif linux_pam && ! printf '%s\n' "$block" | grep -qF "$PROBE after"; then
-        d_warn pam-block "PAM block: written by an older version (no hook after pam_rssh, so the desktop is not told when the phone did not approve)" "sudo $PROG apply --phone ${addr:-<phone-ip>:7777}"
+        d_warn pam-block "PAM block: written by an older version (no hook after pam_rssh, so the desktop is not told when the phone did not approve)" "sudo $PROG apply $pargs"
       elif [ -z "$expected" ]; then
-        d_bad pam-block "PAM block: present, but pam_rssh is not installed to compare it with" "sudo $PROG stage --phone ${addr:-<phone-ip>:7777}"
+        d_bad pam-block "PAM block: present, but pam_rssh is not installed to compare it with" "sudo $PROG stage $pargs"
       elif [ "$block" != "$expected" ]; then
-        d_warn pam-block "PAM block: differs from what this installer writes (flags, helper paths, module name or local reader changed)" "sudo $PROG apply --phone ${addr:-<phone-ip>:7777}"
+        d_warn pam-block "PAM block: differs from what this installer writes (flags, helper paths, module name or local reader changed)" "sudo $PROG apply $pargs"
       else
         d_ok pam-block "PAM block: present in $target, current, intact"
       fi
@@ -1569,6 +1715,8 @@ cmd_doctor() {
     d_bad pam-block "PAM block: not applied: sudo does not ask the phone ($target)" "sudo $PROG setup   (or, if paired already: sudo $PROG apply --phone <phone-ip>:7777)"
   fi
   [ -n "$addr" ] || { phone_valid "${PHONE_ADDR:-}" && addr="$PHONE_ADDR"; }
+  pargs="--phone ${addr:-<phone-ip>:7777}${taddr:+ --tailnet-phone $taddr}"
+  [ -z "$taddr" ] || tset=" --tailnet"
 
   # 3. the module: present, safe to load, loads, has the timeouts
   if mod="$(find_pam_rssh)"; then
@@ -1577,31 +1725,31 @@ cmd_doctor() {
         "sudo chown 0:0 $mod && sudo chmod 0644 $mod"
     elif ! st="$(python3 -I -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1]).pam_sm_authenticate' "$mod" 2>&1)"; then
       d_bad pam-rssh "pam_rssh: $mod does not load or lacks pam_sm_authenticate: $(printf '%s' "$st" | tail -1)" \
-        "sudo rm -f $mod && sudo $PROG stage --phone ${addr:-<phone-ip>:7777}   (rebuilds it)"
+        "sudo rm -f $mod && sudo $PROG stage $pargs   (rebuilds it)"
     else
       case "$(rssh_state)" in
         patched) d_ok pam-rssh "pam_rssh: patched (timeouts): $mod, loads, exports pam_sm_authenticate" ;;
-        stale)   d_warn pam-rssh "pam_rssh: $mod was built with an older timeouts patch" "sudo $PROG apply --phone ${addr:-<phone-ip>:7777}   (rebuilds it)" ;;
+        stale)   d_warn pam-rssh "pam_rssh: $mod was built with an older timeouts patch" "sudo $PROG apply $pargs   (rebuilds it)" ;;
         *)
           if [ "$FAMILY" = freebsd ]; then
             d_warn pam-rssh "pam_rssh: $mod loads, but is NOT patched: the FreeBSD package has no timeouts, so a peer that answers the probe and stalls can hold sudo" \
               "no fix on FreeBSD yet: keep a second root shell open"
           else
             d_warn pam-rssh "pam_rssh: $mod loads, but is NOT patched: no timeouts, so a peer that answers the probe and then stalls can hold sudo" \
-              "sudo $PROG apply --phone ${addr:-<phone-ip>:7777}   (builds the patched module; setup and stage do too)"
+              "sudo $PROG apply $pargs   (builds the patched module; setup and stage do too)"
           fi ;;
       esac
     fi
   else
-    d_bad pam-rssh "pam_rssh: not installed" "sudo $PROG stage --phone ${addr:-<phone-ip>:7777}"
+    d_bad pam-rssh "pam_rssh: not installed" "sudo $PROG stage $pargs"
   fi
 
   # 4. helper scripts (Linux-PAM only: OpenPAM cannot skip a line, so it has none)
   if linux_pam; then
-    doctor_helper helper-probe "$PROBE" sudostamp-probe.sh "sudo $PROG apply --phone ${addr:-<phone-ip>:7777}"
+    doctor_helper helper-probe "$PROBE" sudostamp-probe.sh "sudo $PROG apply $pargs"
     if [ -f "$target" ] && grep -qF "$GATE" "$target"; then gate_expected=1; fi
     if [ "$gate_expected" = 1 ]; then
-      doctor_helper helper-is-local "$GATE" sudostamp-is-local.sh "sudo $PROG apply --phone ${addr:-<phone-ip>:7777}"
+      doctor_helper helper-is-local "$GATE" sudostamp-is-local.sh "sudo $PROG apply $pargs"
       d_ok local-reader "local fingerprint reader: pam_fprintd is tried first at the desk (not over SSH)"
     elif has_fprintd; then
       d_ok local-reader "local fingerprint reader: pam_fprintd is installed; the block does not use it (re-run apply to include it)"
@@ -1611,9 +1759,9 @@ cmd_doctor() {
     # The agents' runner (sudostamp ask). Not on the authentication path: a missing one only
     # means agents cannot ask, so a warning, not a failure.
     if [ ! -e "$RUNNER" ]; then
-      d_warn helper-run "helper $RUNNER is missing: agents cannot use 'sudostamp ask'" "sudo $PROG apply --phone ${addr:-<phone-ip>:7777}"
+      d_warn helper-run "helper $RUNNER is missing: agents cannot use 'sudostamp ask'" "sudo $PROG apply $pargs"
     else
-      doctor_helper helper-run "$RUNNER" sudostamp-run.sh "sudo $PROG apply --phone ${addr:-<phone-ip>:7777}"
+      doctor_helper helper-run "$RUNNER" sudostamp-run.sh "sudo $PROG apply $pargs"
     fi
   else
     d_ok helper-probe "helper scripts: not used on OpenPAM ($FAMILY)"
@@ -1641,26 +1789,34 @@ cmd_doctor() {
     :
   elif [ -z "$addr" ]; then
     d_warn phone "phone: no address to check (none in the PAM block, none given)" "sudo $PROG doctor --phone <phone-ip>:7777"
+  elif [ -n "$taddr" ] && ! phone_offers "$addr" && phone_offers "$taddr"; then
+    # Away from home: sudo skips the LAN line and uses the tailnet's.
+    d_ok phone "phone: $taddr answers over the tailnet and offers $TARGET_USER's pinned key ($addr, its LAN address, does not)"
   elif ! phone_reachable "$addr"; then
     found="$(python3 -I "$HERE/pair.py" discover --timeout 6 2>/dev/null)" || found=""
     newaddr="$(printf '%s\n' "$found" | cut -f1 | grep -vxF "$addr" | grep . | head -1)" || newaddr=""
     if [ -n "$newaddr" ]; then
       d_bad phone "phone: nothing answers at $addr within 4 s, but a SudoStamp phone is now at $newaddr (its address changed). Nothing was rewritten." \
-        "sudo $PROG setup --phone $newaddr"
+        "sudo $PROG setup --phone $newaddr$tset"
     elif printf '%s\n' "$found" | cut -f1 | grep -qxF "$addr"; then
       d_bad phone "phone: $addr is advertising on the network but does not answer on its port within 4 s" \
         "open the SudoStamp app once so it restarts its listener, then: sudo $PROG doctor"
     else
       d_bad phone "phone: nothing answers at $addr within 4 s, and none shows up on the network (discovery only sees it while its 'Pair a computer' screen is open)" \
-        "open the app, tap 'Pair a computer', then: sudo $PROG setup"
+        "open the app, tap 'Pair a computer', then: sudo $PROG setup$tset"
     fi
   elif [ ! -f "$HERE/sudostamp-probe.sh" ]; then
     d_warn phone "phone: answers at $addr, but this installer has no probe to check the key with" "re-download the installer"
-  elif PAM_USER="$TARGET_USER" sh "$HERE/sudostamp-probe.sh" check "phone=$addr" "keys=$KEYDIR"; then
-    d_ok phone "phone: $addr answers within 4 s and offers $TARGET_USER's pinned key"
+  elif phone_offers "$addr"; then
+    st=""
+    if [ -n "$taddr" ]; then
+      if phone_offers "$taddr"; then st="; so does $taddr, over the tailnet"
+      else st="; $taddr, over the tailnet, does not now (Tailscale off on the phone or here?)"; fi
+    fi
+    d_ok phone "phone: $addr answers within 4 s and offers $TARGET_USER's pinned key$st"
   else
     d_bad phone "phone: $addr answers but does not offer the key pinned for $TARGET_USER (paired with another computer, or the app was reinstalled)" \
-      "sudo $PROG setup --phone $addr"
+      "sudo $PROG setup --phone $addr$tset"
   fi
 
   # 7. things that make sudo skip the phone altogether
@@ -1696,6 +1852,10 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --phone)        PHONE_ADDR="${2:-}"; shift 2 ;;
     --phone=*)      PHONE_ADDR="${1#*=}"; shift ;;
+    # An empty value is an error, not "no tailnet": a script's unset variable must not pass quietly.
+    --tailnet-phone)   TAILNET_GIVEN=1; TAILNET_ADDR="${2:-}"; shift; [ $# -eq 0 ] || shift ;;
+    --tailnet-phone=*) TAILNET_GIVEN=1; TAILNET_ADDR="${1#*=}"; shift ;;
+    --tailnet)      TAILNET=1; shift ;;
     --fingerprint)  SUDOSTAMP_FINGERPRINT="${2:-}"; shift 2 ;;
     --fingerprint=*) SUDOSTAMP_FINGERPRINT="${1#*=}"; shift ;;
     --allow-rustup) SUDOSTAMP_ALLOW_RUSTUP=1; shift ;;
@@ -1710,6 +1870,13 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$QR" = 1 ] && { [ "$CMD" != setup ] || [ "$JSON" != 1 ]; }; then echo "--qr is for 'setup --json' (the desktop app)" >&2; exit 2; fi
+if [ "$TAILNET" = 1 ] && [ "$CMD" != setup ]; then echo "--tailnet is for 'setup'; the others take --tailnet-phone <address>:7777" >&2; exit 2; fi
+if [ "$TAILNET_GIVEN" = 1 ]; then
+  case "$CMD" in
+    stage|test|apply) ;;
+    *) echo "--tailnet-phone is for 'stage', 'test' and 'apply' ('setup --tailnet' learns it by pairing)" >&2; exit 2 ;;
+  esac
+fi
 if [ "$JSON" = 1 ]; then
   case "$CMD" in
     doctor) ;;
@@ -1730,5 +1897,5 @@ case "$CMD" in
   status)   cmd_status ;;
   doctor)   cmd_doctor ;;
   uninstall) cmd_uninstall ;;
-  *)        echo "usage: $PROG {setup|stage|test|apply|rollback|status|doctor|uninstall|ask} [--phone host:port] [--fingerprint SHA256:..] [--key LINE] [--yes] [--require-attestation] [--check-revocation] [--json (doctor, setup)] [--qr (setup --json)]"; exit 2 ;;
+  *)        echo "usage: $PROG {setup|stage|test|apply|rollback|status|doctor|uninstall|ask} [--phone host:port] [--tailnet-phone host:port (stage, test, apply)] [--tailnet (setup)] [--fingerprint SHA256:..] [--key LINE] [--yes] [--require-attestation] [--check-revocation] [--json (doctor, setup)] [--qr (setup --json)]"; exit 2 ;;
 esac
