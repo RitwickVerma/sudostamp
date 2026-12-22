@@ -9,7 +9,7 @@ Versions are the app's `versionName`. The host-side tooling is versioned with th
   Sudo still asks over the LAN first; only when the phone is not there does it try the tailnet. A
   Deny is final: the phone is never asked a second time over the other path. It needs an app that
   supports it, Tailscale on both devices, and pairing again. If the phone's Tailscale is off while
-  pairing, setup says so and stays LAN-only.
+  pairing, or you did not turn it on for this computer on the phone, setup says so and stays LAN-only.
 - `stage`, `test` and `apply` take the address by hand: `--tailnet-phone 100.64.0.10:7777`. Only
   Tailscale's own ranges are accepted.
 - With no phone at either address the password prompt still comes after about 4 seconds.

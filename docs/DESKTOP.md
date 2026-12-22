@@ -154,7 +154,7 @@ pause the phone path for a while. Setup and repair need a terminal and the exact
   follows `done`). `ask:"confirm"` is asked for the same questions the interactive run asks (an
   older SudoStamp stack to migrate, a temporary Rust toolchain). With `--tailnet` there is one more
   step, `tailnet`, sent once as `ok` after `pairing`: its text names the phone's tailnet address, or
-  warns that the phone gave none and the setup is LAN-only. The `test` step needs the person
+  warns that the phone gave none, or did not answer there, and the setup is LAN-only. The `test` step needs the person
   to approve on the phone: its start text says so.
 
 ### App implementation notes (where the desktop app pins down what the text above leaves open)

@@ -992,6 +992,10 @@ if args[0] == "pair":
 sys.exit(rc)
 PY
 TI=/w4/tools/install.sh
+# The probe is the real one, except that this container has no 100.64.0.10: while /tmp/fake-ts-at exists,
+# its check of that address goes to the address in the file.
+sed -i 's|^MODE=before$|[ "$1 $2" = "check phone=100.64.0.10:7777" ] \&\& [ -s /tmp/fake-ts-at ] \&\& set -- check "phone=$(cat /tmp/fake-ts-at)" "$3"\n&|' /w4/tools/sudostamp-probe.sh
+check "(the stand-in is in the probe)" grep -q fake-ts-at /w4/tools/sudostamp-probe.sh
 fake_tailscale() {   # $1 = IPv4, $2 = IPv6; empty = none
   printf '#!/bin/sh\ncase "$1 $2" in "ip -4") a="%s" ;; "ip -6") a="%s" ;; *) exit 1 ;; esac\n[ -n "$a" ] && echo "$a"\n' "$1" "$2" > /usr/local/bin/tailscale
   chmod 0755 /usr/local/bin/tailscale
@@ -1023,6 +1027,7 @@ check "a phone address that is not a tailnet one is refused after pairing, befor
 check "through all of that the stack is unchanged" test "$state0" = "$(stack_state)"
 
 printf '100.64.0.10:7777\n[fd7a:115c:a1e0::10]:7777\n' > /tmp/fake-tailnet
+echo 127.0.0.1:7842 > /tmp/fake-ts-at        # the switch on the phone is on: it answers there, with the new key
 pairing_phone 7842
 type_code_from /tmp/p7842.code | bash "$TI" setup --phone 127.0.0.1:7842 --tailnet > /tmp/setup-ts5.log 2>&1
 check "setup --tailnet succeeds" grep -q "Done. Every sudo now asks your phone first" /tmp/setup-ts5.log
@@ -1030,6 +1035,14 @@ check "pair.py was given both of this computer's addresses, IPv4 first" grep -qx
 check "the block has the LAN address, then the first of the phone's tailnet addresses" \
   bash -c "[ \"\$(grep -o 'ssh_agent_addr=[^ ]*' '$TARGET' | tr '\n' ' ')\" = 'ssh_agent_addr=127.0.0.1:7842 ssh_agent_addr=100.64.0.10:7777 ' ]"
 check "sudo works via the phone with NO password" as_user_sudo ""
+
+# The phone reports its address whatever the person chose. With the switch off it does not answer there.
+rm -f /tmp/fake-ts-at
+pairing_phone 7844
+python3 "$W/tools/test/drive_setup.py" "$TI" 127.0.0.1:7844 /tmp/p7844.code /tmp/setup-ts7.out --tailnet > /tmp/setup-ts7.res 2>&1
+check "reported, but no answer over Tailscale: setup succeeds, and the tailnet event says it was not set up" \
+  bash -c "grep -q '^RESULT done=true .*steps=pairing:start,pairing:ok,tailnet:ok,install:start' /tmp/setup-ts7.res && grep -q '\"step\":\"tailnet\".*did not answer over Tailscale' /tmp/setup-ts7.out && grep -q 'WARN.*did not answer over Tailscale' /tmp/setup-ts7.out.stderr"
+check "and the block is LAN-only" bash -c "[ \"\$(grep -c pam_rssh '$TARGET')\" = 1 ] && grep -q 'ssh_agent_addr=127.0.0.1:7844' '$TARGET' && ! grep -q 100.64 '$TARGET'"
 
 : > /tmp/fake-tailnet
 pairing_phone 7843
@@ -1039,8 +1052,8 @@ check "the phone's Tailscale was off (--json): setup still succeeds, with a tail
   bash -c "grep -q '^RESULT done=true .*steps=pairing:start,pairing:ok,tailnet:ok,install:start' /tmp/setup-ts6.res && grep -q '\"step\":\"tailnet\",\"status\":\"ok\",\"text\":\"LAN only: the phone.s Tailscale was off while pairing' /tmp/setup-ts6.out"
 check "and the human text warns" grep -q "WARN.*LAN only: the phone's Tailscale was off while pairing" /tmp/setup-ts6.out.stderr
 check "and the block is LAN-only" bash -c "[ \"\$(grep -c pam_rssh '$TARGET')\" = 1 ] && grep -q 'ssh_agent_addr=127.0.0.1:7843' '$TARGET'"
-pkill -f -- "--port 784[123] " 2>/dev/null
-rm -rf /w4 /usr/local/bin/tailscale /tmp/fake-tailnet /tmp/fake-pair.args
+pkill -f -- "--port 784[1234] " 2>/dev/null
+rm -rf /w4 /usr/local/bin/tailscale /tmp/fake-tailnet /tmp/fake-pair.args /tmp/fake-ts-at
 cat /tmp/pam.one > "$TARGET"; cat /tmp/keys.one > "/etc/authorized_keys/$U.keys"
 
 step "12i. with the phone gone the desktop hears skipped (away)"

@@ -12,14 +12,14 @@ and `pair.py`'s side (pairing v4) is a separate branch; here a wrapper around `p
 
 | What | How | Result |
 |---|---|---|
-| host e2e, Debian 12 | `tools/test/e2e.sh`, real libpam and sudo | 330 passed, 0 failed |
+| host e2e, Debian 12 | `tools/test/e2e.sh`, real libpam and sudo | 334 passed, 0 failed |
 | LAN approves | step 12k (a) | sudo runs; tailnet address never dialled |
 | LAN denies, tailnet phone would approve | 12k (b) | no sudo without the password, password works; tailnet address never dialled |
 | LAN dead (another key, silent, gone), tailnet approves | 12k (c) | sudo runs with no password, one request |
 | both silent | 12k (d) | probes waited 1.50 s and 2.50 s; password works; whole sudo 4.3 s |
 | no tailnet address | 12k (e); block text against 2.1.0's `install.sh`, 5 layouts | same results, byte-identical block |
-| `setup --tailnet` | step 12l | both own addresses handed over, first phone address applied; none reported: LAN-only with a warning, also as JSON; missing tailscale, wrong ranges, `--key`: exit 2 |
-| mutants | 16 on the installer, probe and `ask`; 7 on the desktop; 10 in the container, among them the LAN line as plain `sufficient`, `default=1`, `die`, `ok` | all red |
+| `setup --tailnet` | step 12l | both own addresses handed over, first phone address applied; none reported, or no answer there: LAN-only with a warning, also as JSON; missing tailscale, wrong ranges, a zone id, `--key`: exit 2 |
+| mutants | 20 on the installer, probe and `ask`; 7 on the desktop; 10 in the container, among them the LAN line as plain `sufficient`, `default=1`, `die`, `ok` | all red |
 | **Not yet verified:** the other six images; real pairing v4; a real tailnet with the phone on mobile data | CI; after both branches merge; owner | whether 2.5 s is enough for a first packet through a relay to a dozing phone |
 
 ## Unreleased — insistent approval alert (branch `feat/insistent-approval-alert`)

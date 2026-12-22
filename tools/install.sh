@@ -1073,15 +1073,26 @@ adopt_paired_addr() {
 
 # setup --tailnet, after pairing: the phone's own tailnet address, as it vouched for it inside the
 # pairing (pair.py --tailnet-out: one per line, the preferred first; empty when it has none now).
-# Checked again before it can go into a PAM line.
-adopt_tailnet_addr() {
+# Checked again before it can go into a PAM line, and then dialled: the phone reports its address whatever
+# the person chose there, but answers this computer over Tailscale only if they turned that on (it has
+# recorded their choice by the time it lists the key, which is when pairing ends). A line for a phone
+# that will never answer would only cost every sudo away from home 2.5 s.
+adopt_tailnet_addr() {   # the key just paired, not pinned yet
   local f="$ROOT_TMP/tailnet" text
   [ "$TAILNET" = 1 ] || return 0
   if [ -s "$f" ]; then
     TAILNET_ADDR="$(head -1 "$f")"
     tailnet_valid "$TAILNET_ADDR" || die "pairing gave a tailnet address that is not one; nothing on this computer was changed"
-    text="Away from this network the phone will be reached over Tailscale, at $TAILNET_ADDR"
-    ok "$text"
+    # Two tries: the first packet of a tailnet path may have to find a relay.
+    mkdir -p "$ROOT_TMP/newkey" && printf '%s\n' "$1" > "$ROOT_TMP/newkey/$TARGET_USER.keys"
+    if phone_offers "$TAILNET_ADDR" "$ROOT_TMP/newkey" || phone_offers "$TAILNET_ADDR" "$ROOT_TMP/newkey"; then
+      text="Away from this network the phone will be reached over Tailscale, at $TAILNET_ADDR"
+      ok "$text"
+    else
+      TAILNET_ADDR=""
+      text="LAN only: the tailnet path was not set up because the phone did not answer over Tailscale. Turn on Tailscale for this computer on the phone (pair again) and rerun setup --tailnet."
+      warn "$text"
+    fi
   else
     text="LAN only: the phone's Tailscale was off while pairing, so it gave no tailnet address. To reach it away from home, turn Tailscale on on the phone and run setup --tailnet again."
     warn "$text"
@@ -1270,7 +1281,7 @@ cmd_setup() {
   adopt_paired_addr
   ok "the phone will be reached at $PHONE_ADDR"
   jstep pairing ok "Paired: the phone will be reached at $PHONE_ADDR"
-  adopt_tailnet_addr
+  adopt_tailnet_addr "$key"
 
   say
   say "2/4  Installing pam_rssh"
@@ -1642,8 +1653,9 @@ except Exception:
     sys.exit(1)
 PY
 }
-# Does the phone at $1 offer the target user's pinned key? The probe's own check, from this installer.
-phone_offers() { PAM_USER="$TARGET_USER" sh "$HERE/sudostamp-probe.sh" check "phone=$1" "keys=$KEYDIR"; }
+# Does the phone at $1 offer the target user's key, the pinned one or the one in directory $2? The
+# probe's own check, from this installer.
+phone_offers() { PAM_USER="$TARGET_USER" sh "$HERE/sudostamp-probe.sh" check "phone=$1" "keys=${2:-$KEYDIR}"; }
 # A helper script: present, root-owned, identical to this installer's copy ($3 = its name in
 # tools/; $1 = the check's id, helper-<name>).
 doctor_helper() {

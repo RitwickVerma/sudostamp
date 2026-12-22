@@ -141,6 +141,51 @@ class OwnAddresses(unittest.TestCase):
             self.assertIn("not one bare address", err)
 
 
+class AfterPairing(unittest.TestCase):
+    """setup --tailnet once paired: the phone reported an address, but does it answer there?"""
+
+    def adopt(self, reported, answers_on_try):
+        """adopt_tailnet_addr with a stand-in probe script that finds the new key on try N (0: never)."""
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "tailnet"), "w") as f:
+                f.write(reported)
+            with open(os.path.join(d, "sudostamp-probe.sh"), "w") as f:
+                f.write('echo "$PAM_USER $*" >> %s/calls\n[ "$(cat "${3#keys=}/$PAM_USER.keys")" = "THE KEY" ] || exit 1\n'
+                        '[ "$(grep -c . %s/calls)" = %d ]\n' % (d, d, answers_on_try))
+            r = bash("HERE=%s; ROOT_TMP=%s; TAILNET=1; JSON=1; exec 3>&1 1>&2\nadopt_tailnet_addr 'THE KEY'\n"
+                     'jline addr "$TAILNET_ADDR"; trap - EXIT' % (d, d))
+            self.assertEqual(0, r.returncode, r.stderr)
+            event, addr = (json.loads(l) for l in r.stdout.splitlines())
+            calls = []
+            if os.path.exists(os.path.join(d, "calls")):
+                with open(os.path.join(d, "calls")) as f:
+                    calls = [l.split() for l in f]
+            self.assertEqual(("tailnet", "ok"), (event["step"], event["status"]))
+            self.assertIn(event["text"], r.stderr)          # the person reads what the app does
+            return addr["addr"], event["text"], calls, d
+
+    def test_a_phone_that_answers_over_the_tailnet_is_kept(self):
+        for t in (1, 2):
+            addr, text, calls, d = self.adopt(TAILNET + "\n" + TAILNET6 + "\n", t)
+            self.assertEqual(TAILNET, addr)
+            self.assertIn("will be reached over Tailscale, at " + TAILNET, text)
+            self.assertEqual([["nobody", "check", "phone=" + TAILNET, "keys=%s/newkey" % d]] * t, calls)
+
+    def test_one_that_does_not_is_lan_only_and_says_what_to_do(self):
+        addr, text, calls, _ = self.adopt(TAILNET + "\n", 0)
+        self.assertEqual("", addr)
+        self.assertEqual(2, len(calls))
+        self.assertNotIn("will be reached", text)
+        for part in ("LAN only", "the phone did not answer over Tailscale", "Turn on Tailscale for this computer on the phone",
+                     "pair again", "rerun setup --tailnet"):
+            self.assertIn(part, text)
+
+    def test_one_that_reported_none_is_not_dialled(self):
+        addr, text, calls, _ = self.adopt("", 1)
+        self.assertEqual(("", []), (addr, calls))
+        self.assertIn("Tailscale was off while pairing", text)
+
+
 class Readers(unittest.TestCase):
     """The block taken apart again: `apply` with no address, `doctor`, and taking the block out."""
 

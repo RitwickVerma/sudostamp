@@ -85,7 +85,9 @@ auth [success=ignore ignore=ignore default=ignore]       probe after
 - **Which address.** Only inside 100.64.0.0/10 or fd7a:115c:a1e0::/48, where Tailscale binds an address
   to one node's key. The installer refuses anything else. `setup --tailnet` learns it through pairing
   (the phone reports its own, inside what the code covers); if the phone's Tailscale is off just then
-  the result is LAN-only, with a warning.
+  the result is LAN-only, with a warning. The phone reports its address whatever the person chose there,
+  so setup then runs the probe's check on it, with the key just paired: a phone where Tailscale was not
+  turned on for this computer does not answer, and the result is LAN-only too, saying so.
 - **Not on macOS or FreeBSD.** OpenPAM cannot skip a line, so neither "not there" nor "already
   denied" could skip the second one. The installer refuses the option there.
 - **Readers of the block** (`doctor`, `sudostamp ask --check`, the tray) take the first pam_rssh line as
