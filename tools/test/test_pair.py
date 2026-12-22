@@ -5,7 +5,9 @@ app and the installer must choose the same address for a phone.
     python3 -I tools/test/test_pair.py
 """
 import importlib.util
+import ipaddress
 import os
+import subprocess
 import sys
 import unittest
 
@@ -86,6 +88,57 @@ class ProtocolQr(unittest.TestCase):
                     lambda p: P.s(self.nc) + P.s(P.qr_hello_reply_mac(bytes(16), P.take(p, P.take(p, 0)[1])[0], self.nc)),
                     lambda p: P.s(self.nc[:31]) + P.s(bytes(32)), lambda p: b"\x00\x00"):
             self.assertIsNone(P.qr_hello_on(Liar(lie), s))
+
+
+class ProtocolV4(unittest.TestCase):
+    """Tailnet addresses in the pairing: the same vectors as PairingV4Test.kt and TailnetTest.kt."""
+    key, np_, nh, nc = ProtocolQr.key, ProtocolQr.np_, ProtocolQr.nh, ProtocolQr.nc
+    d, st, secret = ProtocolQr.d, ProtocolQr.st, ProtocolQr.secret
+    host = bytes.fromhex("04b80a6328f448a8796d12339d9c16f4f7c057ba2c7684b396f55b7b95ae6d933c"
+                         "4e308f4b1237f4d7d3798f8c1a834debefacfb70c020e5b2c970916b667e85a8")
+    th = bytes.fromhex("000000046440000a00000010fd7a115ca1e000000000000000000010")
+    tp = bytes.fromhex("000000046440001400000010fd7a115ca1e000000000000000000020")
+
+    def test_vectors(self):
+        self.assertEqual(P.commitment_v4(self.key, self.np_, self.d, self.st, self.tp).hex(),
+                         "aacd0beb6ae03a37ac2c17e6be521e04e1022a605c63906de3b23fe7e10c0f41")
+        self.assertEqual(P.commitment_v4(self.key, self.np_, self.d, self.st, b"").hex(),
+                         "96d3e2aca4bbf0423ec9f83c56c45315ac1f5d18c7e388ae43d6203b6101c918")
+        self.assertEqual(P.code_v4(self.key, self.np_, self.nh, self.d, self.st, self.host, self.th, self.tp), "029614")
+        self.assertEqual(P.code_v4(self.key, self.np_, self.nh, self.d, self.st, b"", self.th, b""), "099822")
+        self.assertEqual(P.code_v4(self.key, self.np_, self.nh, self.d, self.st, self.host, b"", b""), "144655")
+        self.assertEqual(P.qr_commit_mac_v4(self.secret, self.nh, self.nc, self.d, self.host, self.th).hex(),
+                         "19d39d6e2e68b8a97b1513836de201d81ffd9ecc2ecf88dd33d0e5ef23b47fcf")
+        self.assertEqual(P.qr_phone_mac_v4(self.secret, self.nh, self.nc, self.key, self.np_, self.d, self.st, self.tp).hex(),
+                         "6b9ec8d47487602115327f172fafdead9862dd33af777bc16fa5b7864e81fe73")
+
+    def test_tailnet_self(self):
+        self.assertEqual(P.tailnet_self("100.64.0.10,fd7a:115c:a1e0::10"), self.th)
+        self.assertEqual(P.tailnet_self("fd7a:115c:a1e0::10,100.64.0.10"), self.th)
+        self.assertEqual(P.tailnet_self("100.127.255.255"), P.s(bytes([100, 127, 255, 255])))
+        for bad in ("", ",", "100.64.0.10,", " 100.64.0.10", "100.64.0.10 fd7a:115c:a1e0::10", "100.64.0.10,100.64.0.11",
+                    "100.64.0.10,100.64.0.10", "100.63.255.255", "100.128.0.0", "192.0.2.1", "fd00::1", "fd7a:115c:a1e1::1",
+                    "fd7a:115c:a1e0::10%tailscale0", "100.64.0.10/32", "box.example.ts.net", "::ffff:100.64.0.10",
+                    "100.64.0.10,fd7a:115c:a1e0::10,fd7a:115c:a1e0::11"):
+            self.assertRaises(ValueError, P.tailnet_self, bad)
+
+    def test_only_the_one_encoding_decodes(self):
+        v4, v6 = self.th[:8], self.th[8:]
+        for good in (b"", v4, v6, self.th, self.tp):
+            self.assertEqual(P.tailnet_encode(P.tailnet_decode(good)), good)
+        self.assertEqual([str(a) for a in P.tailnet_decode(self.th)], ["100.64.0.10", "fd7a:115c:a1e0::10"])
+        for bad in (v6 + v4, v4 + v4, v4 + P.s(bytes([100, 64, 0, 11])), v6 + v6, self.th + b"\0", self.th + bytes(4), self.th[:-1],
+                    P.s(bytes([192, 0, 2, 1])), P.s(ipaddress.ip_address("fd00::1").packed), P.s(bytes([100, 64, 0])),
+                    P.s(ipaddress.ip_address("::ffff:100.64.0.10").packed), b"\0\0\0\4"):
+            self.assertRaises(ValueError, P.tailnet_decode, bad)
+
+    def test_bad_options_exit_2_before_the_phone_is_dialled(self):
+        # Port 1 on loopback would be refused at once with exit 1 if it were dialled.
+        for extra in (["--tailnet-self", "192.0.2.1"], ["--tailnet-self", ""], ["--tailnet-self", "100.64.0.10,100.64.0.11"],
+                      ["--tailnet-out", "/nonexistent/x"]):
+            r = subprocess.run([sys.executable, "-I", os.path.join(here, "..", "pair.py"), "pair", "--phone", "127.0.0.1:1"] + extra,
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual((r.returncode, r.stdout), (2, ""), (extra, r.stderr))
 
 
 class ProtocolV2(unittest.TestCase):

@@ -481,6 +481,10 @@ class Fuzz(unittest.TestCase):
             self.fault, self.r = fault, rnd or random.Random(0)
             self.v3 = v3            # False: an app before 2.0, which knows no pairing v3 message
             self.host = None        # the host key it received (v3)
+            self.v4 = True          # False: an app that knows no pairing v4 message
+            self.th = None          # the computer's tailnet addresses it received (v4)
+            self.tp = P.tailnet_encode([ipaddress.ip_address("100.64.0.20"), ipaddress.ip_address("fd7a:115c:a1e0::20")])
+            self.names = []         # every message it was sent
             self.np = bytes(range(100, 132))
             self.dialled = P.endpoint(("192.168.1.50", 7777))
             if fault == "relay":                       # it committed to where IT was reached: not where we dialled
@@ -504,8 +508,34 @@ class Fuzz(unittest.TestCase):
         def close(self):
             pass
 
+        def committed(self):
+            """What goes into c: c itself is right whatever Tp is, so a malformed one meets the parser."""
+            return P.hashlib.sha256(P.framed(P.COMMIT_TAG_V4, P_KEY, self.np, self.dialled, self.stable, self.sent_tp())).digest()
+
+        def sent_tp(self):
+            return {"tp-range": P.s(bytes([192, 0, 2, 1])), "tp-trailing": self.tp + b"\0", "tp-order": self.tp[8:] + self.tp[:8],
+                    "tp-two": self.tp[:8] * 2, "tp-none": b""}.get(self.fault, self.tp)
+
+        def ext_v4(self, name, payload):
+            f = self.fault
+            if not self.v4 or f == "refuse-v4":
+                return None
+            if name == P.EXT_COMMIT_V4:
+                return P.s(self.committed())
+            self.nh, o = P.take(payload, 0)
+            self.host, o = P.take(payload, o)
+            self.th, o = P.take(payload, o)
+            assert o == len(payload)
+            if f == "mitm-th":          # someone between offers their own address as the computer's
+                self.th = P.tailnet_encode([ipaddress.ip_address("100.64.0.66")])
+            tp = P.tailnet_encode([ipaddress.ip_address("100.64.0.66")]) if f == "mitm-tp" else self.sent_tp()
+            return P.s(P_KEY) + P.s(self.np) + P.s(self.dialled) + P.s(self.stable) + P.s(tp) + (b"\0" if f == "trailing-v4" else b"")
+
         def ext(self, name, payload, limit=4096):
             f = self.fault
+            self.names.append(name)
+            if name in (P.EXT_COMMIT_V4, P.EXT_REVEAL_V4):
+                return self.ext_v4(name, payload)
             if name == getattr(P, "EXT_ATTEST", None):
                 if not self.attests:
                     return None   # a phone without attest-v1: pairing must still go through, unattested
@@ -563,9 +593,12 @@ class Fuzz(unittest.TestCase):
             return [P_KEY] if self.done and self.fault not in ("no-yes", "taps-no") else []
 
         def typed_code(self):
+            if self.th is not None:
+                return P.code_v4(P_KEY, self.np, self.nh, self.dialled, self.stable, self.host, self.th, self.sent_tp())
             return P.code(P_KEY, self.np, self.nh, self.dialled, self.stable, self.host)
 
-    def pair_once(self, phone, typed=None, addr_out=None, qr_secret_file=None, host_key_pub=None):
+    def pair_once(self, phone, typed=None, addr_out=None, qr_secret_file=None, host_key_pub=None,
+                  tailnet=None, tailnet_out=None):
         real_agent, real_read = P.Agent, P.read_line
         P.Agent = phone
         P.read_line = lambda: typed if typed is not None else phone.typed_code()
@@ -574,7 +607,8 @@ class Fuzz(unittest.TestCase):
         args = type("A", (), {"phone": "192.168.1.50:7777", "label": "host", "addr_out": addr_out,
                               "attest_out": None, "require_attestation": False, "check_revocation": False,
                               "json_fd": None, "fail_out": None, "qr_secret_file": qr_secret_file,
-                              "host_key_pub": host_key_pub})()
+                              "host_key_pub": host_key_pub,
+                              "tailnet": tailnet, "tailnet_out": tailnet_out})()
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), deadline(5):
                 P.cmd_pair(args)
@@ -665,6 +699,66 @@ class Fuzz(unittest.TestCase):
             self.assertEqual(out, "")
             self.assertIsNotNone(code)
 
+    TH = bytes.fromhex("000000046440000a00000010fd7a115ca1e000000000000000000010")
+
+    def test_pairing_v4_carries_both_address_sets_and_writes_the_phones(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "tailnet")
+            for host, fault, want in ((HOST_PUB.hex(), None, "100.64.0.20:7777\n[fd7a:115c:a1e0::20]:7777\n"),
+                                      (None, None, "100.64.0.20:7777\n[fd7a:115c:a1e0::20]:7777\n"), (None, "tp-none", "")):
+                ph = Fuzz.Phone(fault)
+                code, out, err = self.pair_once(ph, host_key_pub=host, tailnet=self.TH, tailnet_out=f)
+                self.assertIsNone(code, err)
+                self.assertTrue(out.startswith("ecdsa-sha2-nistp256 "), out)
+                self.assertEqual((ph.th, ph.host), (self.TH, HOST_PUB if host else b""))
+                with open(f) as fh:
+                    self.assertEqual(fh.read(), want)
+                os.unlink(f)
+            for fault in ("mitm-th", "mitm-tp", "tp-range", "tp-trailing", "tp-order", "tp-two", "trailing-v4", "refuse-v4"):
+                ph = Fuzz.Phone(fault)
+                code, out, err = self.pair_once(ph, host_key_pub=HOST_PUB.hex(), tailnet=self.TH, tailnet_out=f)
+                self.assertEqual(out, "", fault)
+                self.assertIsNotNone(code, fault)
+                self.assertFalse(os.path.exists(f), fault)
+
+    def test_v4_never_falls_back_to_an_older_pairing(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            for ph, q in ((Fuzz.Phone(), None), (Fuzz.QrPhone(), self.qr_file(d))):
+                ph.v4 = False
+                code, out, err = self.pair_once(ph, typed="", host_key_pub=HOST_PUB.hex(), tailnet=self.TH, qr_secret_file=q)
+                self.assertEqual(out, "")
+                self.assertIn("NOTHING was pinned", str(code))
+                self.assertFalse({P.EXT_COMMIT, P.EXT_REVEAL, P.EXT_REVEAL_V3, P.EXT_QR_COMMIT, P.EXT_QR_COMMIT_V2} & set(ph.names), ph.names)
+
+    def test_qr_pairing_v4(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            q, f = self.qr_file(d), os.path.join(d, "tailnet")
+            ph = Fuzz.QrPhone()
+            code, out, err = self.pair_once(ph, typed="", qr_secret_file=q, host_key_pub=HOST_PUB.hex(), tailnet=self.TH, tailnet_out=f)
+            self.assertIsNone(code, err)
+            self.assertTrue(out.startswith("ecdsa-sha2-nistp256 "), out)
+            self.assertEqual((ph.th, ph.host), (self.TH, HOST_PUB))
+            with open(f) as fh:
+                self.assertEqual(fh.read(), "100.64.0.20:7777\n[fd7a:115c:a1e0::20]:7777\n")
+            os.unlink(f)
+            for fault in ("mitm-th", "mitm-tp", "tp-range", "tp-trailing", "tp-order", "tp-two", "trailing-v4", "refuse-v4"):
+                code, out, err = self.pair_once(Fuzz.QrPhone(fault), typed="", qr_secret_file=q, tailnet=self.TH, tailnet_out=f)
+                self.assertEqual(out, "", fault)
+                self.assertIsNotNone(code, fault)
+                self.assertFalse(os.path.exists(f), fault)
+            # The phone asks the person about the addresses; until they finish there, nothing is pinned.
+            saved, P.CONFIRM_S = P.CONFIRM_S, 1
+            try:
+                code, out, err = self.pair_once(Fuzz.QrPhone("no-yes"), typed="", qr_secret_file=q, tailnet=self.TH, tailnet_out=f)
+            finally:
+                P.CONFIRM_S = saved
+            self.assertEqual(out, "", err)
+            self.assertIn("NOT pinned", str(code))
+            self.assertFalse(os.path.exists(f))
+
     def test_cmd_pair_random_phone_answers_never_pin(self):
         class Noise(Fuzz.Phone):
             def ext(self, name, payload, limit=4096):
@@ -683,7 +777,7 @@ class Fuzz(unittest.TestCase):
         def body(i, r):
             ph = Noise(rnd=r)
             ph.nh = rbytes(r, 32)
-            code, out, err = self.pair_once(ph, typed="%06d" % r.randrange(10 ** 6))
+            code, out, err = self.pair_once(ph, typed="%06d" % r.randrange(10 ** 6), tailnet=self.TH if i % 2 else None)
             self.assertEqual(out, "", "pinned a key on garbage: %r" % out)
             self.assertIsNotNone(code)
         cases("pair/cmd_pair-noise", 10, max(200, ITER // 20), body)
@@ -698,6 +792,7 @@ class Fuzz(unittest.TestCase):
         thing of its own answer."""
         def ext(self, name, payload, limit=4096):
             f, s = self.fault, Fuzz.QR
+            self.names.append(name)
             if name == getattr(P, "EXT_ATTEST", None):
                 return None
             if name == P.EXT_QR_HELLO:
@@ -710,6 +805,21 @@ class Fuzz(unittest.TestCase):
                 if f == "liar-hello":            # says SUCCESS without knowing the secret
                     m = bytes(32)
                 return P.s(self.nc) + P.s(m)
+            if name == P.EXT_QR_COMMIT_V4:
+                if not self.v4 or f == "refuse-v4":
+                    return None
+                nh, o = P.take(payload, 0)
+                self.host, o = P.take(payload, o)
+                self.th, o = P.take(payload, o)
+                mac, o = P.take(payload, o)
+                th = P.tailnet_encode([ipaddress.ip_address("100.64.0.66")]) if f == "mitm-th" else self.th
+                nc, self.nc = self.nc, None
+                if o != len(payload) or not P.hmac.compare_digest(mac, P.qr_commit_mac_v4(s, nh, nc, self.dialled, self.host, th)):
+                    return None
+                self.nh = nh
+                m = P.qr_phone_mac_v4(s, nh, nc, P_KEY, self.np, self.dialled, self.stable, self.sent_tp())
+                tp = P.tailnet_encode([ipaddress.ip_address("100.64.0.66")]) if f == "mitm-tp" else self.sent_tp()
+                return b"".join(P.s(x) for x in (P_KEY, self.np, self.dialled, self.stable, tp, m)) + (b"\0" if f == "trailing-v4" else b"")
             if name == P.EXT_QR_COMMIT_V2 and not self.v3:
                 return None
             if name in (P.EXT_QR_COMMIT, P.EXT_QR_COMMIT_V2):
@@ -755,6 +865,7 @@ class Fuzz(unittest.TestCase):
                 mac, _ = P.take(payload, o)
                 if f == "refuse-done" or nh != self.nh or not P.hmac.compare_digest(mac, P.qr_done_mac(Fuzz.QR, nh, P_KEY)):
                     return None
+                self.done = True
                 return b""
             raise AssertionError(name)
 
@@ -824,7 +935,7 @@ class Fuzz(unittest.TestCase):
             q = self.qr_file(d)
 
             def body(i, r):
-                code, out, err = self.pair_once(Noise(rnd=r), typed="", qr_secret_file=q)
+                code, out, err = self.pair_once(Noise(rnd=r), typed="", qr_secret_file=q, tailnet=self.TH if i % 2 else None)
                 self.assertEqual(out, "", "pinned a key on garbage: %r" % out)
                 self.assertIsNotNone(code)
             cases("pair/cmd_pair-qr-noise", 11, max(200, ITER // 20), body)

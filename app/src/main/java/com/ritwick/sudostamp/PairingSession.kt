@@ -1,5 +1,6 @@
 package com.ritwick.sudostamp
 
+import java.net.InetAddress
 import java.security.SecureRandom
 
 /**
@@ -38,6 +39,11 @@ import java.security.SecureRandom
  * commit is -- because there it proves nothing; a second message that does prove it still stops
  * the pairing, as in code mode.
  *
+ * TAILNET ADDRESSES (version 4, see [Pairing]). The computer may offer its own tailnet addresses.
+ * They count only if the person turned them on, with a fingerprint ([acceptTailnet]), by the
+ * moment the pairing finishes. A QR pairing has no moment for that, being over as soon as the
+ * computer proves the secret; so one that carries such an offer also waits in [State.CONFIRM].
+ *
  * All methods are synchronized: the listener thread drives the protocol, the UI reads [view].
  */
 class PairingSession(
@@ -49,12 +55,18 @@ class PairingSession(
     enum class State { IDLE, WAITING, COMMITTED, CODE, CONFIRM, DONE, INTERRUPTED, REJECTED, EXPIRED, OUTDATED }
 
     /** A code-mode pairing the person confirmed: what the caller records (see [Hosts]). */
-    class Confirmed(val id: String, val label: String?, val client: String, val hostKey: ByteArray?)
+    class Confirmed(
+        val id: String, val label: String?, val client: String, val hostKey: ByteArray?,
+        /** The computer's tailnet addresses, only if the person turned them on. */
+        val tailnet: List<InetAddress> = emptyList(),
+    )
 
     /** What the screen shows. [code] only in CODE; [label]/[client] once a computer asked. */
     data class View(
         val state: State, val label: String?, val client: String?, val code: String?, val deadline: Long,
         val qr: Boolean = false,
+        /** The tailnet addresses the computer offers, once it has, and whether they are on. */
+        val tailnet: List<InetAddress> = emptyList(), val tailnetOn: Boolean = false,
     )
 
     /** The Keystore's attestation of a new key: the challenge it was made with, and the
@@ -78,6 +90,11 @@ class PairingSession(
     private var code: String? = null
     /** Pairing v3: the computer's host key H (a P-256 point), or null for a v2 computer. */
     private var hostKey: ByteArray? = null
+    /** Version 4: this phone's tailnet addresses as committed to ([Tailnet.encode]), null below it. */
+    private var phoneTailnet: ByteArray? = null
+    /** Version 4: the addresses the computer offered, and whether the person turned them on. */
+    private var hostTailnet: List<InetAddress> = emptyList()
+    private var tailnetOn = false
     /** Set in QR mode only: the secret the scanned code carried. */
     private var qr: ByteArray? = null
     /** QR mode: the nonce each connection's hello was answered with (Nc), spent by its commit.
@@ -117,7 +134,7 @@ class PairingSession(
     @Synchronized
     fun view(): View {
         expire()
-        return View(state, label, client, code, deadline, qr != null)
+        return View(state, label, client, code, deadline, qr != null, hostTailnet, tailnetOn)
     }
 
     /** True while the phone should be discoverable: only until a computer has committed. */
@@ -152,6 +169,19 @@ class PairingSession(
     fun commit(
         fromClient: String, connId: Long, rawLabel: ByteArray,
         dialledAt: ByteArray, stableAt: ByteArray, makeKey: (challenge: ByteArray) -> NewKey?,
+    ): ByteArray? = commitWith(fromClient, connId, rawLabel, dialledAt, stableAt, null, makeKey)
+
+    /** pair-commit-v4: [commit], also committing to [tp], this phone's tailnet addresses
+     *  ([Tailnet.encode]). Only a version 4 reveal can follow. */
+    @Synchronized
+    fun commitV4(
+        fromClient: String, connId: Long, rawLabel: ByteArray,
+        dialledAt: ByteArray, stableAt: ByteArray, tp: ByteArray, makeKey: (challenge: ByteArray) -> NewKey?,
+    ): ByteArray? = commitWith(fromClient, connId, rawLabel, dialledAt, stableAt, tp, makeKey)
+
+    private fun commitWith(
+        fromClient: String, connId: Long, rawLabel: ByteArray,
+        dialledAt: ByteArray, stableAt: ByteArray, tp: ByteArray?, makeKey: (challenge: ByteArray) -> NewKey?,
     ): ByteArray? {
         expire()
         if (qr != null) return null
@@ -173,11 +203,24 @@ class PairingSession(
         dialled = dialledAt.copyOf()
         stable = stableAt.copyOf()
         phoneNonce = np
-        return Pairing.commitment(k.blob, np, dialledAt, stableAt)
+        phoneTailnet = tp?.copyOf()
+        return if (tp == null) Pairing.commitment(k.blob, np, dialledAt, stableAt)
+        else Pairing.commitmentV4(k.blob, np, dialledAt, stableAt, tp)
     }
 
-    /** What the phone reveals: its key for this computer, its nonce, and the two endpoints. */
-    class Reveal(val keyBlob: ByteArray, val phoneNonce: ByteArray, val dialled: ByteArray, val stable: ByteArray)
+    /** A version 4 commit that is not one (see [Pairing.parseCommitV4]). It ends a code-mode
+     *  pairing, as any second commit does; a QR pairing it cannot touch. */
+    @Synchronized
+    fun malformedCommit() {
+        if (qr == null && armed()) interrupt()
+    }
+
+    /** What the phone reveals: its key for this computer, its nonce, the two endpoints and, in
+     *  version 4, its tailnet addresses as committed to. */
+    class Reveal(
+        val keyBlob: ByteArray, val phoneNonce: ByteArray, val dialled: ByteArray, val stable: ByteArray,
+        val tailnet: ByteArray? = null,
+    )
 
     /**
      * pair-reveal: the computer's nonce, on the SAME connection as its commit, and (v3) its host
@@ -189,6 +232,8 @@ class PairingSession(
         expire()
         if (state != State.COMMITTED || qr != null) return null
         if (fromClient != client || connId != conn) { interrupt(); return null }
+        // Committed as version 4: a reveal that leaves the tailnet addresses out is a downgrade.
+        if (phoneTailnet != null) { interrupt(); return null }
         if (nh.size != Pairing.NONCE_BYTES) return null
         // A host key that is not a P-256 point stops the pairing: see AgentService for why it is
         // not refused quietly (the computer would retry without one).
@@ -200,6 +245,56 @@ class PairingSession(
         code = Pairing.code(k.blob, np, nh, dialled!!, stable!!, h)
         state = State.CODE
         return Reveal(k.blob.copyOf(), np.copyOf(), dialled!!.copyOf(), stable!!.copyOf())
+    }
+
+    /**
+     * pair-reveal-v4: also the computer's tailnet addresses, which the code covers with ours.
+     * [m] is null for a message that did not parse. Unlike [reveal], everything wrong with it ends
+     * the pairing: the computer never goes on with an older version, and nobody can make it.
+     */
+    @Synchronized
+    fun revealV4(fromClient: String, connId: Long, m: Pairing.RevealV4?): Reveal? {
+        expire()
+        if (state != State.COMMITTED || qr != null) return null
+        val tp = phoneTailnet
+        val th = m?.let { Tailnet.decode(it.tailnet) }
+        if (fromClient != client || connId != conn || tp == null || m == null || th == null ||
+            m.hostNonce.size != Pairing.NONCE_BYTES || !(m.hostKey.isEmpty() || validHostKey(m.hostKey))) {
+            interrupt()
+            return null
+        }
+        val k = key!!
+        val np = phoneNonce!!
+        hostNonce = m.hostNonce.copyOf()
+        hostKey = m.hostKey.takeIf { it.isNotEmpty() }?.copyOf()
+        hostTailnet = th
+        code = Pairing.codeV4(k.blob, np, m.hostNonce, dialled!!, stable!!, m.hostKey, m.tailnet, tp)
+        state = State.CODE
+        return Reveal(k.blob.copyOf(), np.copyOf(), dialled!!.copyOf(), stable!!.copyOf(), tp.copyOf())
+    }
+
+    /** Names the pairing whose offered addresses may be turned on right now; null when there is
+     *  nothing to turn on. Taken when the switch is touched and given back to [acceptTailnet], so a
+     *  fingerprint asked for during one pairing can never count for another. */
+    @Synchronized
+    fun tailnetTicket(): String? {
+        expire()
+        return key?.id?.takeIf { hostTailnet.isNotEmpty() && (state == State.CODE || state == State.CONFIRM) }
+    }
+
+    /** The person turned the offered addresses on. ONLY for the callback of a fingerprint that
+     *  succeeded. False when the pairing [ticket] names is over. */
+    @Synchronized
+    fun acceptTailnet(ticket: String): Boolean {
+        if (tailnetTicket() != ticket) return false
+        tailnetOn = true
+        return true
+    }
+
+    /** The person turned them off again. */
+    @Synchronized
+    fun declineTailnet() {
+        tailnetOn = false
     }
 
     /**
@@ -225,7 +320,7 @@ class PairingSession(
         if (state != State.CONFIRM) return null
         val from = client ?: return null
         state = State.DONE
-        return Confirmed(key!!.id, label, from, hostKey?.copyOf())
+        return Confirmed(key!!.id, label, from, hostKey?.copyOf(), if (tailnetOn) hostTailnet else emptyList())
     }
 
     /** The person says the computer did NOT report the pairing: stop it, throw its key away. */
@@ -268,7 +363,7 @@ class PairingSession(
     fun qrHello(connId: Long, tag: ByteArray, nq: ByteArray): QrHelloReply? {
         expire()
         val s = qr ?: return null
-        val open = state == State.WAITING || state == State.COMMITTED || (state == State.DONE && now() < deadline)
+        val open = state == State.WAITING || state == State.COMMITTED || state == State.CONFIRM || (state == State.DONE && now() < deadline)
         if (!open || nq.size != Pairing.NONCE_BYTES || !Pairing.same(tag, Pairing.qrHello(s))) return null
         val nc = random(Pairing.NONCE_BYTES)
         helloNonces[connId] = nc
@@ -276,7 +371,11 @@ class PairingSession(
     }
 
     /** What the phone answers a valid pair-qr commit with. */
-    class QrReply(val keyBlob: ByteArray, val phoneNonce: ByteArray, val dialled: ByteArray, val stable: ByteArray, val mac: ByteArray)
+    class QrReply(
+        val keyBlob: ByteArray, val phoneNonce: ByteArray, val dialled: ByteArray, val stable: ByteArray, val mac: ByteArray,
+        /** Version 4: this phone's tailnet addresses, which [mac] covers. */
+        val tailnet: ByteArray? = null,
+    )
 
     /**
      * pair-qr from [fromClient] on [connId], after a hello on the same connection: the computer's
@@ -298,12 +397,58 @@ class PairingSession(
             stableAt.size != Pairing.ENDPOINT_BYTES || (h != null && !validHostKey(h))) return null
         val expected = if (h == null) Pairing.qrCommitMac(s, nh, nc, dialledAt) else Pairing.qrCommitMacV3(s, nh, nc, dialledAt, h)
         if (!Pairing.same(mac, expected)) return null
-        when (state) {
-            State.WAITING -> Unit
-            State.COMMITTED -> { interrupt(); return null }
-            State.DONE -> { if (now() < deadline) interrupt(); return null }
-            else -> return null
+        if (!qrMayCommit()) return null
+        val np = qrMakeKey(fromClient, connId, nh, dialledAt, stableAt, makeKey) ?: return null
+        hostKey = h?.copyOf()
+        val k = key!!
+        return QrReply(k.blob.copyOf(), np.copyOf(), dialledAt.copyOf(), stableAt.copyOf(),
+            Pairing.qrPhoneMac(s, nh, nc, k.blob, np, dialledAt, stableAt))
+    }
+
+    /**
+     * pair-qr-v4: [qrCommit] with the computer's tailnet addresses, answered with ours ([tp],
+     * encoded). [m] is null for a message that did not parse. As there, nothing without a valid MAC
+     * has any effect; but a message that HAS one and is malformed inside ends the pairing.
+     */
+    @Synchronized
+    fun qrCommitV4(
+        fromClient: String, connId: Long, m: Pairing.QrCommitV4?,
+        dialledAt: ByteArray, stableAt: ByteArray, tp: ByteArray, makeKey: (challenge: ByteArray) -> NewKey?,
+    ): QrReply? {
+        expire()
+        val s = qr ?: return null
+        val nc = helloNonces.remove(connId) ?: return null
+        if (m == null || dialledAt.size != Pairing.ENDPOINT_BYTES || stableAt.size != Pairing.ENDPOINT_BYTES) return null
+        if (!Pairing.same(m.mac, Pairing.qrCommitMacV4(s, m.hostNonce, nc, dialledAt, m.hostKey, m.tailnet))) return null
+        if (!qrMayCommit()) return null
+        val th = Tailnet.decode(m.tailnet)
+        if (th == null || m.hostNonce.size != Pairing.NONCE_BYTES || !(m.hostKey.isEmpty() || validHostKey(m.hostKey))) {
+            interrupt()
+            return null
         }
+        val np = qrMakeKey(fromClient, connId, m.hostNonce, dialledAt, stableAt, makeKey) ?: return null
+        hostKey = m.hostKey.takeIf { it.isNotEmpty() }?.copyOf()
+        hostTailnet = th
+        phoneTailnet = tp.copyOf()
+        val k = key!!
+        return QrReply(k.blob.copyOf(), np.copyOf(), dialledAt.copyOf(), stableAt.copyOf(),
+            Pairing.qrPhoneMacV4(s, m.hostNonce, nc, k.blob, np, dialledAt, stableAt, tp), tp.copyOf())
+    }
+
+    /** Whether a commit that PROVED the secret may go ahead. A second one stops the pairing,
+     *  finished or not: someone else holds the secret. */
+    private fun qrMayCommit(): Boolean = when (state) {
+        State.WAITING -> true
+        State.COMMITTED, State.CONFIRM -> { interrupt(); false }
+        State.DONE -> { if (now() < deadline) interrupt(); false }
+        else -> false
+    }
+
+    /** The accepted QR commit: makes the key and records the exchange. Returns Np. */
+    private fun qrMakeKey(
+        fromClient: String, connId: Long, nh: ByteArray, dialledAt: ByteArray, stableAt: ByteArray,
+        makeKey: (challenge: ByteArray) -> NewKey?,
+    ): ByteArray? {
         val np = random(Pairing.NONCE_BYTES)
         val k = makeKey(Pairing.attestChallenge(np, dialledAt, stableAt)) ?: return null
         state = State.COMMITTED
@@ -314,13 +459,17 @@ class PairingSession(
         stable = stableAt.copyOf()
         phoneNonce = np
         hostNonce = nh.copyOf()
-        hostKey = h?.copyOf()
-        return QrReply(k.blob.copyOf(), np.copyOf(), dialledAt.copyOf(), stableAt.copyOf(),
-            Pairing.qrPhoneMac(s, nh, nc, k.blob, np, dialledAt, stableAt))
+        return np
     }
 
+    /** True for a QR pairing that will wait for the person ([State.CONFIRM]) after [qrDone],
+     *  because the computer offers tailnet addresses; the caller then records nothing yet. */
+    @Synchronized
+    fun qrAsksPerson(): Boolean = qr != null && hostTailnet.isNotEmpty()
+
     /** pair-qr-done: on the commit's own connection, proving the secret over the key. Returns the
-     *  key's id on success; anything else is refused without effect. */
+     *  key's id on success; anything else is refused without effect. The pairing is then finished,
+     *  unless the person is still to decide about the tailnet addresses ([qrAsksPerson]). */
     @Synchronized
     fun qrDone(fromClient: String, connId: Long, nh: ByteArray, mac: ByteArray): String? {
         expire()
@@ -328,7 +477,12 @@ class PairingSession(
         val k = key ?: return null
         if (state != State.COMMITTED || fromClient != client || connId != conn || !Pairing.same(nh, hostNonce)) return null
         if (!Pairing.same(mac, Pairing.qrDoneMac(s, nh, k.blob))) return null
-        state = State.DONE
+        if (qrAsksPerson()) {
+            state = State.CONFIRM
+            deadline = now() + Pairing.CODE_TTL_MS
+        } else {
+            state = State.DONE
+        }
         return k.id
     }
 
@@ -371,6 +525,7 @@ class PairingSession(
     private fun clear() {
         label = null; client = null; conn = -1; key = null; dialled = null; stable = null
         phoneNonce = null; hostNonce = null; code = null; qr = null; hostKey = null; helloNonces.clear()
+        phoneTailnet = null; hostTailnet = emptyList(); tailnetOn = false
     }
 
     private fun validHostKey(h: ByteArray) = runCatching { Hpke.publicKey(h) }.isSuccess
