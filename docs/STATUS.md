@@ -12,12 +12,13 @@ Checked on the JVM and against fake phones only. **Not run on an emulator, a pho
 | What | How | Result |
 |---|---|---|
 | shared vectors | commitment, code, macC, macP and the address encoding: `PairingV4Test`, `TailnetTest` and `test_pair.py` hold the same numbers | equal; v2, v3 and qr-v1 vectors unchanged |
-| JVM suite | `testDebugUnitTest --rerun-tasks` | 308 tests, 0 failures, 0 errors, 0 skipped (272 before) |
-| host | `test_pair.py`, `test_fuzz_pair.py` under pytest | 42 passed (35 before) |
+| JVM suite | `testDebugUnitTest --rerun-tasks` | 315 tests, 0 failures, 0 errors, 0 skipped (272 before) |
+| host | `test_pair.py`, `test_fuzz_pair.py` under pytest | 43 passed (35 before) |
 | who is served | `NetTest`: pinned peer over a VPN; its neighbour; carrier NAT; a 100.64/10 Wi-Fi; another VPN; the LAN rule answer for answer | as designed |
 | what it may do | `TailnetTest`: keys listed, other keys, pairing messages, secrets | as designed |
 | stored record | `HostsTest`: round trips, records of every earlier version, damaged pins | old records have no pins and are written back unchanged |
 | mutants | each guard broken once: 41 in the app (`Net.admit`, `Tailnet`, `Reach`, `Host`, the v4 hashes, the session), 18 in `pair.py` | all red. One was green first: nothing proved that a yes for one computer is forgotten before the next pairing; the test was added |
+| after a security review | a pin counts only on the phone's own address from the same record (`HostsTest`, `TailnetTest`, `PairingV4Test`), and is an expected address only over the tailnet (`HostsTest`); 9 mutants in the app, 1 in `pair.py` | all red |
 | build | `lintDebug`, `assembleDebug` | ok |
 | secrets over a pinned peer (last commit, droppable) | `SecretGateTest`, `TailnetTest`; 2 mutants | same pin rule as sudo; both red; 309 JVM tests, 0 failures |
 | **Not yet verified:** the switch and its fingerprint prompt, *Finish* by QR code, *Turn off*, the *Over Tailscale* label, `AgentService`'s wiring | emulator (pending) | |
