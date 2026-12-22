@@ -93,20 +93,20 @@ object Hosts {
     }
 
     /** A request from [id], sent from [client], was approved: trusts it and records [client].
-     *  True if it was pending. */
+     *  [tailnet]: it came in by the tailnet rule ([Reach.tailnet]). True if it was pending. */
     @Synchronized
-    fun approvedFrom(ctx: Context, id: String, client: String): Boolean {
-        val (list, wasPending) = approved(all(ctx), id, client)
+    fun approvedFrom(ctx: Context, id: String, client: String, tailnet: Boolean = false): Boolean {
+        val (list, wasPending) = approved(all(ctx), id, client, tailnet)
         save(ctx, list)
         return wasPending
     }
 
     /** [list] after an approval for [id] from [client], and whether [id] was pending. */
-    fun approved(list: List<Host>, id: String, client: String): Pair<List<Host>, Boolean> {
+    fun approved(list: List<Host>, id: String, client: String, tailnet: Boolean = false): Pair<List<Host>, Boolean> {
         val h = list.firstOrNull { it.id == id } ?: return Pair(list, false)
-        // A pinned tailnet address is expected anyway: recording it would only make the LAN
+        // A pinned tailnet address is expected there anyway: recording it would only make the LAN
         // address the computer was last seen at look new again.
-        val seen = if (pinned(h, client)) h.seenFrom else client
+        val seen = if (tailnet && pinned(h, client)) h.seenFrom else client
         return Pair(list.map { if (it.id == id) it.copy(confirmed = true, seenFrom = seen) else it }, !h.confirmed)
     }
 
@@ -124,16 +124,16 @@ object Hosts {
 
     /**
      * Null when a request in [h]'s name from [client] comes from an address that computer is
-     * known by (the one it paired from, its last approved request's, or a tailnet address pinned
-     * for it); otherwise that
-     * address, to show beside [client]. Anything on the LAN can learn a paired computer's key
+     * known by (the one it paired from, its last approved request's, or, only when the connection
+     * came in by the tailnet rule ([tailnet]), one pinned for it: on a Wi-Fi network that uses the
+     * same range, that address is anyone's); otherwise that address, to show beside [client]. Anything on the LAN can learn a paired computer's key
      * (the phone lists them) and ask in its name, so the address is the one hint the person
      * has. Advisory, never a refusal: a computer that changed address must still get sudo.
      * The pre-1.4 entry has no address and carries its own warning.
      */
-    fun expectedFrom(h: Host, client: String): String? = when {
+    fun expectedFrom(h: Host, client: String, tailnet: Boolean = false): String? = when {
         h.pairedFrom.isEmpty() && h.seenFrom.isEmpty() -> null
-        client == h.pairedFrom || client == h.seenFrom || pinned(h, client) -> null
+        client == h.pairedFrom || client == h.seenFrom || (tailnet && pinned(h, client)) -> null
         else -> h.seenFrom.ifEmpty { h.pairedFrom }
     }
 

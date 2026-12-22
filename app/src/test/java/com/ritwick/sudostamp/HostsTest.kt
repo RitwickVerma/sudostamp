@@ -147,16 +147,25 @@ class HostsTest {
 
     @Test
     fun `a pinned tailnet address is an expected one, its neighbour is not`() {
-        assertEquals(null, Hosts.expectedFrom(pinned, Net.peerText(ip("100.64.0.10"))))
-        assertEquals(null, Hosts.expectedFrom(pinned, Net.peerText(ip("fd7a:115c:a1e0::10"))))
-        assertEquals("192.168.1.7", Hosts.expectedFrom(pinned, "100.64.0.11"))
-        assertEquals("not pinned", "192.168.1.7", Hosts.expectedFrom(a, "100.64.0.10"))
+        assertEquals(null, Hosts.expectedFrom(pinned, Net.peerText(ip("100.64.0.10")), tailnet = true))
+        assertEquals(null, Hosts.expectedFrom(pinned, Net.peerText(ip("fd7a:115c:a1e0::10")), tailnet = true))
+        assertEquals("192.168.1.7", Hosts.expectedFrom(pinned, "100.64.0.11", tailnet = true))
+        assertEquals("not pinned", "192.168.1.7", Hosts.expectedFrom(a, "100.64.0.10", tailnet = true))
+    }
+
+    @Test
+    fun `a pinned address on the LAN is an address like any other`() {
+        // A Wi-Fi network numbered from 100.64.0.0/10: whoever has the pinned address there is not
+        // the computer it was pinned for.
+        for (p in pinned.tailnet) assertEquals("192.168.1.7", Hosts.expectedFrom(pinned, Net.peerText(p), tailnet = false))
+        val seen = Hosts.approved(listOf(pinned), pinned.id, "100.64.0.10", tailnet = false).first.single()
+        assertEquals("recorded, as every LAN address is", "100.64.0.10", seen.seenFrom)
     }
 
     @Test
     fun `approving over the tailnet keeps the LAN address it was last seen at`() {
         val h = pinned.copy(confirmed = false, seenFrom = "192.168.1.9")
-        val (list, wasPending) = Hosts.approved(listOf(h), h.id, "100.64.0.10")
+        val (list, wasPending) = Hosts.approved(listOf(h), h.id, "100.64.0.10", tailnet = true)
         assertTrue(wasPending)
         assertEquals(listOf(h.copy(confirmed = true)), list)
         assertEquals("192.168.1.30", Hosts.approved(list, h.id, "192.168.1.30").first[0].seenFrom)

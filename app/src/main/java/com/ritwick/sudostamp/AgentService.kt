@@ -538,7 +538,7 @@ class AgentService : Service() {
                     newRequestId(), Keys.newSigner(Keys.aliasFor(host.id)), data,
                     host.id, host.label, host.confirmed, client, System.currentTimeMillis(),
                     seen?.text, seen?.conflicted == true,
-                    expectedFrom = Hosts.expectedFrom(host, client), tailnet = conn.reach.tailnet,
+                    expectedFrom = Hosts.expectedFrom(host, client, conn.reach.tailnet), tailnet = conn.reach.tailnet,
                 )
                 val waitStart = SystemClock.elapsedRealtimeNanos()
                 val der = askUser(p)
@@ -554,7 +554,7 @@ class AgentService : Service() {
                 limiter.approved()
                 AgentProtocol.writeFrame(out, AgentProtocol.signResponse(SshSig.signatureBlob(der)))
                 Log.i(TAG, "signed via biometric for ${host.id}")
-                if (Hosts.approvedFrom(this, host.id, client)) Log.i(TAG, "${host.id} approved for the first time: trusted")
+                if (Hosts.approvedFrom(this, host.id, client, conn.reach.tailnet)) Log.i(TAG, "${host.id} approved for the first time: trusted")
                 return waited
             }
 
