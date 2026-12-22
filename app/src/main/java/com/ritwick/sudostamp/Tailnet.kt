@@ -73,3 +73,28 @@ object Tailnet {
         if (it is Inet4Address) it.hostAddress!! else Net.compress(it.address)
     }
 }
+
+/**
+ * What one admitted connection may do. A LAN connection may do everything it always could. One
+ * that came in as a pinned tailnet peer speaks for the computers that pinned exactly that address
+ * and for nothing else: it learns only their keys, asks only in their names, and cannot pair.
+ * Pure, and asked per frame with the computers as stored NOW, so turning it off acts at once.
+ */
+class Reach(private val way: Net.Way, private val peer: InetAddress) {
+
+    val tailnet: Boolean get() = way == Net.Way.TAILNET
+
+    private fun serves(h: Host): Boolean = !tailnet || h.tailnet.any { it.address.contentEquals(peer.address) }
+
+    /** The computers whose keys this connection may be told. */
+    fun visible(hosts: List<Host>): List<Host> = hosts.filter(::serves)
+
+    /** Why a request with [h]'s key (null: no paired computer's) is refused on this connection
+     *  whatever else it says, or null to go on to the usual checks. */
+    fun refusal(h: Host?): Refusal? =
+        if (tailnet && (h == null || !serves(h))) Refusal.NOT_PINNED_TAILNET else null
+
+    /** Whether the extension [name] is looked at at all. Over the tailnet only the description of a
+     *  sudo is: every pairing message is refused before it can touch a pairing, and so are secrets. */
+    fun allows(name: String): Boolean = !tailnet || name == AgentProtocol.EXT_CONTEXT
+}

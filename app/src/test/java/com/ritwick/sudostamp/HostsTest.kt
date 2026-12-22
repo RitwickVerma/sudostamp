@@ -77,6 +77,63 @@ class HostsTest {
         assertEquals(null, Hosts.expectedFrom(Host(Hosts.LEGACY_ID, "", 0L, true, ""), "192.0.2.66"))
     }
 
+    private fun ip(s: String) = java.net.InetAddress.getByName(s)
+    private val pinned = a.copy(tailnet = listOf(ip("100.64.0.10"), ip("fd7a:115c:a1e0::10")))
+
+    @Test
+    fun `round-trips the pinned tailnet addresses, with and without the fields before them`() {
+        val list = listOf(pinned, pinned.copy(hostKey = "BAAA"), pinned.copy(seenFrom = "192.0.2.44"),
+            pinned.copy(hostKey = "BAAA", seenFrom = "192.0.2.44"), b.copy(tailnet = listOf(ip("fd7a:115c:a1e0::10"))), a)
+        for (h in list) assertEquals(listOf(h), Hosts.decode(Hosts.encode(listOf(h))))
+        assertEquals(list.map { it.tailnet }, Hosts.decode(Hosts.encode(list)).map { it.tailnet })
+    }
+
+    @Test
+    fun `records from every earlier version read as having no pins, and are written back unchanged`() {
+        val five = "0123456789abcdef\t1\t1\tZQ==\tMTkyLjAuMi43"
+        for (old in listOf(five, "$five\tBAAA", "$five\tBAAA\tMTkyLjAuMi45", "$five\t\tMTkyLjAuMi45")) {
+            val h = Hosts.decode(old).single()
+            assertEquals(old, emptyList<java.net.InetAddress>(), h.tailnet)
+            assertEquals(old, Hosts.encode(listOf(h)))
+        }
+    }
+
+    @Test
+    fun `damaged pins are no pins, not a lost computer and never a wrong pin`() {
+        val five = "0123456789abcdef\t1\t1\tZQ==\tMTkyLjAuMi43"
+        fun b64(x: ByteArray) = java.util.Base64.getEncoder().encodeToString(x)
+        for (t in listOf("not base64!", b64(Fuzz.str(ip("192.0.2.66").address)), b64(ByteArray(3)), "")) {
+            val h = Hosts.decode("$five\tBAAA\t\t$t").single()
+            assertEquals(t, emptyList<java.net.InetAddress>(), h.tailnet)
+            assertEquals("BAAA", h.hostKey)
+        }
+    }
+
+    @Test
+    fun `turning it off takes one computer's pins and nothing else`() {
+        val other = b.copy(tailnet = listOf(ip("100.64.0.11")))
+        assertEquals(listOf(a, other), Hosts.unpinned(listOf(pinned, other), a.id))
+        assertEquals(listOf(ip("100.64.0.11")), Hosts.pins(Hosts.unpinned(listOf(pinned, other), a.id)))
+        assertEquals(pinned.tailnet + other.tailnet, Hosts.pins(listOf(pinned, other)))
+    }
+
+    @Test
+    fun `a pinned tailnet address is an expected one, its neighbour is not`() {
+        assertEquals(null, Hosts.expectedFrom(pinned, Net.peerText(ip("100.64.0.10"))))
+        assertEquals(null, Hosts.expectedFrom(pinned, Net.peerText(ip("fd7a:115c:a1e0::10"))))
+        assertEquals("192.168.1.7", Hosts.expectedFrom(pinned, "100.64.0.11"))
+        assertEquals("not pinned", "192.168.1.7", Hosts.expectedFrom(a, "100.64.0.10"))
+    }
+
+    @Test
+    fun `approving over the tailnet keeps the LAN address it was last seen at`() {
+        val h = pinned.copy(confirmed = false, seenFrom = "192.168.1.9")
+        val (list, wasPending) = Hosts.approved(listOf(h), h.id, "100.64.0.10")
+        assertTrue(wasPending)
+        assertEquals(listOf(h.copy(confirmed = true)), list)
+        assertEquals("192.168.1.30", Hosts.approved(list, h.id, "192.168.1.30").first[0].seenFrom)
+    }
+
     @Test
     fun `approving records the address and trusts the computer, nothing else`() {
         val (list, wasPending) = Hosts.approved(listOf(a, b), b.id, "192.0.2.5")

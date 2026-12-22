@@ -86,6 +86,49 @@ class TailnetTest {
         assertTrue("the generator must reach valid encodings", good > 0)
     }
 
+    // ------------------------------------------------------------- what a connection may do
+
+    private val a = Host("aaaaaaaaaaaaaaaa", "a", 1L, true, "192.0.2.1", tailnet = listOf(ip("100.64.0.10")))
+    private val b = Host("bbbbbbbbbbbbbbbb", "b", 1L, true, "192.0.2.2", tailnet = listOf(ip("100.64.0.11"), ip("fd7a:115c:a1e0::10")))
+    private val lanOnly = Host("cccccccccccccccc", "c", 1L, true, "192.0.2.3")
+    private val all = listOf(a, b, lanOnly)
+    private fun over(peer: String) = Reach(Net.Way.TAILNET, ip(peer))
+    private val lan = Reach(Net.Way.LAN, ip("192.168.1.7"))
+
+    @Test
+    fun `a tailnet peer is told only the keys of the computers that pinned it`() {
+        assertEquals(listOf(a), over("100.64.0.10").visible(all))
+        assertEquals(listOf(b), over("fd7a:115c:a1e0::10").visible(all))
+        val twin = lanOnly.copy(tailnet = a.tailnet)
+        assertEquals("two computers' entries, one address", listOf(a, twin), over("100.64.0.10").visible(listOf(a, b, twin)))
+        assertEquals("the LAN sees all, as before", all, lan.visible(all))
+    }
+
+    @Test
+    fun `a tailnet peer asking with any other key is refused, and the LAN is not affected`() {
+        assertNull(over("100.64.0.10").refusal(a))
+        for (other in listOf(b, lanOnly, null)) assertEquals(Refusal.NOT_PINNED_TAILNET, over("100.64.0.10").refusal(other))
+        assertEquals("turned off since", Refusal.NOT_PINNED_TAILNET, over("100.64.0.10").refusal(Hosts.unpinned(all, a.id).first()))
+        for (any in listOf(a, b, lanOnly, null)) assertNull(lan.refusal(any))
+    }
+
+    private val pairingMessages = listOf(Pairing.EXT_COMMIT, Pairing.EXT_COMMIT_V1, Pairing.EXT_COMMIT_V4, Pairing.EXT_REVEAL,
+        Pairing.EXT_REVEAL_V3, Pairing.EXT_REVEAL_V4, Pairing.EXT_DONE, Pairing.EXT_QR_HELLO, Pairing.EXT_QR_COMMIT,
+        Pairing.EXT_QR_COMMIT_V2, Pairing.EXT_QR_COMMIT_V4, Pairing.EXT_QR_DONE, Pairing.EXT_ATTEST)
+    private val secretMessages = listOf(SecretProtocol.EXT_HELLO, SecretProtocol.EXT_REQUEST)
+
+    @Test
+    fun `no pairing message is looked at over the tailnet`() {
+        for (m in pairingMessages + "unheard-of@sudostamp") assertFalse(m, over("100.64.0.10").allows(m))
+        assertTrue("what a sudo is for", over("100.64.0.10").allows(AgentProtocol.EXT_CONTEXT))
+        for (m in pairingMessages + secretMessages + AgentProtocol.EXT_CONTEXT) assertTrue(m, lan.allows(m))
+    }
+
+    @Test
+    fun `no secret is asked for over the tailnet`() {
+        for (m in secretMessages) assertFalse(m, over("100.64.0.10").allows(m))
+    }
+
     @Test
     fun `this phone's own addresses come from its VPN networks, one per family or none`() {
         fun own(vararg a: String) = Tailnet.text(Tailnet.own(a.map { Net.Prefix(ip(it), 32) }))

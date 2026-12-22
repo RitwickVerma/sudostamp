@@ -39,7 +39,8 @@ enum class Refusal(val code: String) {
     UNKNOWN_KEY("k"),
     /** A paired computer's key, but not asked to sign a 32-byte pam_rssh challenge. */
     NOT_A_CHALLENGE("c"),
-    /** The peer is not on the Wi-Fi or Ethernet subnet the connection arrived on. */
+    /** The peer is not on the Wi-Fi or Ethernet subnet the connection arrived on, nor a tailnet
+     *  address pinned for a computer. */
     OUTSIDE_LAN("l"),
     /** Too many unapproved requests overall ([Limiter.GLOBAL_LIMIT]). */
     RATE_LIMITED("g"),
@@ -53,6 +54,8 @@ enum class Refusal(val code: String) {
     BAD_REQUEST("b"),
     /** A secret request from a computer none of whose requests was ever approved. */
     PENDING("p"),
+    /** A pinned tailnet peer asking for what its pin does not cover: another key, or a secret. */
+    NOT_PINNED_TAILNET("t"),
 }
 
 /**

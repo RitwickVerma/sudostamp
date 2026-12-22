@@ -90,6 +90,56 @@ class NetTest {
         assertFalse("never mixed", Net.allowedPeer(ip("192.168.1.20"), ip("127.0.0.1"), wifi, true))
     }
 
+    // ---------------------------------------------------------------- the pinned tailnet peer
+
+    private val vpn = listOf(Net.Prefix(ip("100.64.0.20"), 32), Net.Prefix(ip("fd7a:115c:a1e0::20"), 128))
+    private val pins = listOf(ip("100.64.0.10"), ip("fd7a:115c:a1e0::10"))
+    private fun admit(local: String, peer: String, lan: List<Net.Prefix> = wifi, vpn: List<Net.Prefix> = this.vpn,
+                      pins: List<InetAddress> = this.pins, loop: Boolean = false) =
+        Net.admit(ip(local), ip(peer), lan, loop, { vpn }, { pins })
+
+    @Test
+    fun `a pinned peer arriving on the phone's own tailnet address is served, as such`() {
+        assertEquals(Net.Way.TAILNET, admit("100.64.0.20", "100.64.0.10"))
+        assertEquals(Net.Way.TAILNET, admit("fd7a:115c:a1e0::20", "fd7a:115c:a1e0::10"))
+        assertEquals("with no Wi-Fi at all", Net.Way.TAILNET, admit("100.64.0.20", "100.64.0.10", lan = emptyList()))
+    }
+
+    @Test
+    fun `any other tailnet peer is refused - the pin is one address, not a range`() {
+        assertEquals(null, admit("100.64.0.20", "100.64.0.11"))
+        assertEquals(null, admit("fd7a:115c:a1e0::20", "fd7a:115c:a1e0::11"))
+        assertEquals("nothing pinned", null, admit("100.64.0.20", "100.64.0.10", pins = emptyList()))
+    }
+
+    @Test
+    fun `a pinned address that did not arrive over a VPN is refused - carrier NAT, a 100_64 Wi-Fi`() {
+        // On mobile data the carrier's own 100.64/10: the local address is on no VPN network.
+        assertEquals(null, admit("100.70.1.2", "100.64.0.10"))
+        assertEquals("no VPN is up", null, admit("100.64.0.20", "100.64.0.10", vpn = emptyList()))
+        // A Wi-Fi network numbered from 100.64/10, the pinned address inside its subnet.
+        val hotel = listOf(Net.Prefix(ip("100.64.0.5"), 10))
+        assertEquals(null, admit("100.64.0.5", "100.64.0.10", lan = hotel))
+        assertEquals("nor to the Wi-Fi address", null, admit("192.168.1.20", "100.64.0.10"))
+    }
+
+    @Test
+    fun `another VPN is refused even for a pinned peer - the local address must be a tailnet one`() {
+        val office = listOf(Net.Prefix(ip("10.8.0.2"), 24), Net.Prefix(ip("fd00::2"), 64))
+        assertEquals(null, admit("10.8.0.2", "100.64.0.10", vpn = office))
+        assertEquals(null, admit("fd00::2", "fd7a:115c:a1e0::10", vpn = office))
+    }
+
+    @Test
+    fun `the LAN rule is untouched, and is never answered with the tailnet's rights`() {
+        for ((l, p) in listOf("192.168.1.20" to "192.168.1.7", "192.168.1.20" to "192.168.2.7", "10.120.4.9" to "10.120.4.77",
+                "fd7a:115c:a1e0::5" to "fd7a:115c:a1e0::9", "8.8.8.8" to "8.8.4.4", "127.0.0.1" to "127.0.0.1"))
+            for (loop in listOf(false, true))
+                assertEquals("$l <- $p", if (Net.allowedPeer(ip(l), ip(p), wifi, loop)) Net.Way.LAN else null,
+                    admit(l, p, loop = loop, pins = emptyList()))
+        assertEquals("a pin on a LAN peer changes nothing", Net.Way.LAN, admit("192.168.1.20", "192.168.1.7", pins = listOf(ip("192.168.1.7"))))
+    }
+
     @Test
     fun `prefix arithmetic`() {
         assertTrue(Net.inPrefix(ip("10.1.2.3"), Net.Prefix(ip("10.0.0.0"), 8)))

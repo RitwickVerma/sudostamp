@@ -63,6 +63,30 @@ object Net {
         return lan.any { p -> p.address.address.contentEquals(local.address) && inPrefix(peer, p) }
     }
 
+    /** Which rule let a connection in: it decides what the connection may then do ([Reach]). */
+    enum class Way { LAN, TAILNET }
+
+    /**
+     * Whether a connection may be served, and by which rule; null to refuse it unread.
+     *
+     * [allowedPeer] is asked first and is untouched. The one other way in is a PINNED TAILNET PEER,
+     * and all of it must hold: the connection arrived on an address the phone holds on a VPN network
+     * ([vpn]), that address is a tailnet one, and the peer is, byte for byte, an address pinned for
+     * some paired computer ([pins]). So a VPN's range is never trusted, and a carrier's or a Wi-Fi
+     * network's own 100.64.0.0/10 is refused: neither is a VPN network.
+     *
+     * [vpn] and [pins] are asked for only when needed: most connections are the LAN's.
+     */
+    fun admit(
+        local: InetAddress, peer: InetAddress, lan: List<Prefix>, allowLoopback: Boolean,
+        vpn: () -> List<Prefix>, pins: () -> Collection<InetAddress>,
+    ): Way? = when {
+        allowedPeer(local, peer, lan, allowLoopback) -> Way.LAN
+        Tailnet.inRange(local) && pins().any { it.address.contentEquals(peer.address) } &&
+            vpn().any { it.address.address.contentEquals(local.address) } -> Way.TAILNET
+        else -> null
+    }
+
     fun inPrefix(a: InetAddress, p: Prefix): Boolean {
         val x = a.address
         val y = p.address.address
@@ -76,19 +100,25 @@ object Net {
     }
 
     /** The phone's addresses on Wi-Fi and Ethernet networks (not mobile data, not VPNs). */
+    fun lanPrefixes(ctx: Context): List<Prefix> = prefixes(ctx) { caps ->
+        (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) &&
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    }
+
+    /** The phone's addresses on VPN networks. Android does not say WHICH app's VPN it is. */
+    fun vpnPrefixes(ctx: Context): List<Prefix> = prefixes(ctx) { it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) }
+
     @Suppress("DEPRECATION")   // allNetworks: there is no non-callback replacement
-    fun lanPrefixes(ctx: Context): List<Prefix> = try {
+    private fun prefixes(ctx: Context, wanted: (NetworkCapabilities) -> Boolean): List<Prefix> = try {
         val cm = ctx.getSystemService(ConnectivityManager::class.java)
         cm.allNetworks.flatMap { n ->
             val caps = cm.getNetworkCapabilities(n) ?: return@flatMap emptyList()
-            val lan = (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) &&
-                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-            if (!lan) return@flatMap emptyList()
+            if (!wanted(caps)) return@flatMap emptyList()
             cm.getLinkProperties(n)?.linkAddresses.orEmpty().map { Prefix(it.address, it.prefixLength) }
         }
     } catch (e: Exception) {
-        emptyList()   // fail closed: no known LAN means no connection is served
+        emptyList()   // fail closed: no known network means no connection is served
     }
 
     /**
@@ -117,6 +147,9 @@ object Net {
         is Inet6Address -> "[${compress(a.address)}]:$port"
         else -> "${a.hostAddress}:$port"
     }
+
+    /** How a peer is named on screen, in the history and in a [Host]: its address, IPv6 in brackets. */
+    fun peerText(a: InetAddress): String = hostPort(a, 0).substringBeforeLast(':')
 
     /** The Wi-Fi interface's IPv6 addresses, for [stableAddress]. */
     fun localV6(): List<Inet6Address> = try {
