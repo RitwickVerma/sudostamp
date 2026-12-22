@@ -2,6 +2,20 @@
 
 Versions are the app's `versionName`. The host-side tooling is versioned with the repo.
 
+## Unreleased
+
+### Approve away from home, over Tailscale
+- The phone can now accept a computer over Tailscale (or headscale) when it is not on the same
+  network. It is off unless you turn it on, for one computer at a time: pair the computer again with
+  its Tailscale addresses, and the phone shows *Also accept this computer over Tailscale*. Turning
+  that on needs your fingerprint. The computer's side of this (`setup`) is not in this change yet.
+- Only that computer's exact addresses are accepted, never the whole tailnet. Over Tailscale it can
+  ask only in its own name, and it cannot pair. Every request still needs your fingerprint, and the
+  approval screen says *Over Tailscale*.
+- *Turn off* in the list of computers stops it at once. To turn it on again, pair again.
+- Secret requests (`sudostamp input`) are not accepted over Tailscale.
+- Nothing changes for computers you have already paired, or on your own network.
+
 ## 2.1.0 — 2026-12-17
 
 Approval requests now ring until you answer, and on a locked phone the approval screen opens by
