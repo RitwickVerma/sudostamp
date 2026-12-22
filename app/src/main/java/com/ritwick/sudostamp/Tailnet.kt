@@ -81,11 +81,11 @@ object Tailnet {
  * the SAME record), and for nothing else: it learns only their keys, asks only in their names, and cannot pair.
  * Pure, and asked per frame with the computers as stored NOW, so turning it off acts at once.
  */
-class Reach(private val way: Net.Way, private val peer: InetAddress, private val local: InetAddress? = null) {
+class Reach(private val way: Net.Way, private val peer: InetAddress, private val local: InetAddress) {
 
     val tailnet: Boolean get() = way == Net.Way.TAILNET
 
-    private fun serves(h: Host): Boolean = !tailnet || (if (local == null) h.tailnet else h.pinnedAt(local)).any { it.address.contentEquals(peer.address) }
+    private fun serves(h: Host): Boolean = !tailnet || h.pinnedAt(local).any { it.address.contentEquals(peer.address) }
 
     /** The computers whose keys this connection may be told. */
     fun visible(hosts: List<Host>): List<Host> = hosts.filter(::serves)

@@ -696,7 +696,7 @@ class AgentService : Service() {
         limiter.approved()
         AgentProtocol.writeFrame(out, SecretProtocol.answerFrame(a!!, der!!))
         Log.i(TAG, "secret sent to ${host.id}")
-        if (Hosts.approvedFrom(this, host.id, client)) Log.i(TAG, "${host.id} approved for the first time: trusted")
+        if (Hosts.approvedFrom(this, host.id, client, conn.reach.tailnet)) Log.i(TAG, "${host.id} approved for the first time: trusted")
         return waited
     }
 

@@ -20,7 +20,7 @@ Checked on the JVM and against fake phones only. **Not run on an emulator, a pho
 | mutants | each guard broken once: 41 in the app (`Net.admit`, `Tailnet`, `Reach`, `Host`, the v4 hashes, the session), 18 in `pair.py` | all red. One was green first: nothing proved that a yes for one computer is forgotten before the next pairing; the test was added |
 | after a security review | a pin counts only on the phone's own address from the same record (`HostsTest`, `TailnetTest`, `PairingV4Test`), and is an expected address only over the tailnet (`HostsTest`); 9 mutants in the app, 1 in `pair.py` | all red |
 | build | `lintDebug`, `assembleDebug` | ok |
-| secrets over a pinned peer (last commit, droppable) | `SecretGateTest`, `TailnetTest`; 2 mutants | same pin rule as sudo; both red; 309 JVM tests, 0 failures |
+| secrets over a pinned peer (droppable: this commit and "secrets over a pinned tailnet peer") | `SecretGateTest`, `TailnetTest`; 3 mutants | same pin rule as sudo; all red; with it, 316 JVM tests, 0 failures |
 | **Not yet verified:** the switch and its fingerprint prompt, *Finish* by QR code, *Turn off*, the *Over Tailscale* label, `AgentService`'s wiring | emulator (pending) | |
 | **Not yet verified:** a sudo approved with the phone on mobile data; another tailnet node refused; Android's own view of the VPN network | a phone and a computer on one tailnet (pending) | |
 
