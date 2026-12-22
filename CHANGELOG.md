@@ -2,6 +2,21 @@
 
 Versions are the app's `versionName`. The host-side tooling is versioned with the repo.
 
+## Unreleased
+
+### Away from home, over your tailnet (Linux computers)
+- **`sudo sudostamp setup --tailnet`** pairs as usual and also remembers the phone's Tailscale address.
+  Sudo still asks over the LAN first; only when the phone is not there does it try the tailnet. A
+  Deny is final: the phone is never asked a second time over the other path. It needs an app that
+  supports it, Tailscale on both devices, and pairing again. If the phone's Tailscale is off while
+  pairing, setup says so and stays LAN-only.
+- `stage`, `test` and `apply` take the address by hand: `--tailnet-phone 100.64.0.10:7777`. Only
+  Tailscale's own ranges are accepted.
+- With no phone at either address the password prompt still comes after about 4 seconds.
+- `doctor`, `sudostamp ask --check` and the desktop app check both addresses: ready if either answers.
+- Not on macOS or FreeBSD, whose PAM cannot skip a line. Without the option nothing changes: the
+  lines in sudo's PAM file are the same as before.
+
 ## 2.1.0 — 2026-12-17
 
 Approval requests now ring until you answer, and on a locked phone the approval screen opens by
