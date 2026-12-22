@@ -208,6 +208,26 @@ class PairingV4Test {
     }
 
     @Test
+    fun `a yes for one computer never carries over to the next`() {
+        // Without a clean start, the next computer would be served over the tailnet unasked.
+        val p = codeShown()
+        p.acceptTailnet(p.tailnetTicket()!!)
+        p.done("192.0.2.2", nh)!!
+        p.confirm()!!
+        p.arm()
+        p.commitV4("192.0.2.3", 2, "next".toByteArray(), dialled, stable, tp, newKey)!!
+        p.revealV4("192.0.2.3", 2, msg(th = otherT))!!
+        assertFalse(p.view().tailnetOn)
+        p.done("192.0.2.3", nh)!!
+        assertEquals(emptyList<InetAddress>(), p.confirm()!!.tailnet)
+        // Nor do the addresses: a computer that offers none has none, in either older version.
+        p.arm()
+        p.commit("192.0.2.4", 3, "older".toByteArray(), dialled, stable, newKey)!!
+        assertNotNull("the older reveal is not taken for a downgrade", p.reveal("192.0.2.4", 3, nh, h))
+        assertEquals(emptyList<InetAddress>(), p.view().tailnet)
+    }
+
+    @Test
     fun `with no addresses offered there is nothing to turn on`() {
         val p = codeShown(th = none)
         assertNull(p.tailnetTicket())
