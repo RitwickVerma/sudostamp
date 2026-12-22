@@ -1006,6 +1006,9 @@ check "no Tailscale address: exit 2, says so" bash -c "[ $rc = 2 ] && grep -q 'n
 fake_tailscale 192.0.2.7 ""
 bash "$TI" setup --phone 127.0.0.1:7841 --tailnet </dev/null > /tmp/setup-ts2.log 2>&1; rc=$?
 check "an address outside the ranges: exit 2" bash -c "[ $rc = 2 ] && grep -q 'did not print one address' /tmp/setup-ts2.log"
+fake_tailscale 100.64.0.7 fd7a:115c:a1e0::7%eth0
+bash "$TI" setup --phone 127.0.0.1:7841 --tailnet </dev/null > /tmp/setup-ts2b.log 2>&1; rc=$?
+check "an address with a zone id: exit 2" bash -c "[ $rc = 2 ] && grep -q 'not one bare address' /tmp/setup-ts2b.log"
 fake_tailscale 100.64.0.7 fd7a:115c:a1e0::7
 bash "$TI" setup --phone 127.0.0.1:7841 --tailnet --key "$KEYLINE" </dev/null > /tmp/setup-ts3.log 2>&1; rc=$?
 check "with --key there is no pairing to carry the addresses: exit 2" bash -c "[ $rc = 2 ] && grep -q 'needs pairing' /tmp/setup-ts3.log"

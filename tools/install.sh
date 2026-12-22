@@ -458,6 +458,11 @@ read_tailnet_self() {
   v4="$(timeout 10 tailscale ip -4 2>/dev/null)" || v4=""
   v6="$(timeout 10 tailscale ip -6 2>/dev/null)" || v6=""
   [ -n "$v4$v6" ] || usage_die "setup --tailnet: this computer has no Tailscale address. Is it logged in? (tailscale up)"
+  # Bare addresses only, before python sees them: IPv6Address takes a zone (fd7a:...::7%eth0), and
+  # calls it inside the range.
+  case "$v4$v6" in *[!0-9A-Fa-f.:]*)
+    usage_die "setup --tailnet: 'tailscale ip' printed something that is not one bare address in Tailscale's ranges (an interface like %eth0, a second address, or other text)" ;;
+  esac
   TAILNET_SELF="$(python3 -I - "$v4" "$v6" <<'PY'
 import ipaddress, sys
 try:

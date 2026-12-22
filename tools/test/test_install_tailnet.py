@@ -131,6 +131,15 @@ class OwnAddresses(unittest.TestCase):
             self.assertEqual((2, ""), (rc, out), args)
             self.assertIn(why, err)
 
+    def test_only_a_bare_address_is_one(self):
+        # python's IPv6Address takes a zone id, and says the address is inside the range.
+        for v4, v6 in (("", "fd7a:115c:a1e0::7%eth0"), ("100.64.0.7", "fd7a:115c:a1e0::7%1"), ("100.64.0.7%eth0", ""),
+                       ("", "[fd7a:115c:a1e0::7]"), ("100.64.0.7/32", ""), ("100.64.0.7,100.64.0.8", ""),
+                       ("100.64.0.7 ", ""), ("", "fd7a:115c:a1e0::7%")):
+            rc, out, err = self.read(v4, v6)
+            self.assertEqual((2, ""), (rc, out), (v4, v6))
+            self.assertIn("not one bare address", err)
+
 
 class Readers(unittest.TestCase):
     """The block taken apart again: `apply` with no address, `doctor`, and taking the block out."""
