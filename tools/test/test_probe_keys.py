@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -88,6 +89,60 @@ class ProbeKeyFile(unittest.TestCase):
         # Control: the check can say no (2), so the green cases above mean something.
         other = BLOB[:-1] + b"j"
         self.assertEqual(2, self.check("ecdsa-sha2-nistp256 %s x\n" % base64.b64encode(other).decode()))
+
+
+class Budget(unittest.TestCase):
+    """budget=<seconds>, the whole script: two addresses share the 4 s one dead phone may cost."""
+
+    def probe(self, *extra, blob=None):
+        """(exit status, seconds, was it dialled) of `sudostamp-probe check` against a phone that never
+        answers, or one that lists [blob]."""
+        phone = FakePhone(blob) if blob else None
+        srv = phone.srv if phone else socket.socket()
+        if phone:
+            phone.start()
+        else:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "user.keys"), "w") as f:
+                f.write("ecdsa-sha2-nistp256 %s phone\n" % base64.b64encode(BLOB).decode())
+            port = phone.port if phone else srv.getsockname()[1]
+            t = time.monotonic()
+            r = subprocess.run(["sh", PROBE, "check", "phone=127.0.0.1:%d" % port, "keys=" + d] + list(extra),
+                               env=dict(os.environ, PAM_USER="user"), capture_output=True, timeout=20)
+            t = time.monotonic() - t
+        if phone:
+            return r.returncode, t, True
+        srv.settimeout(0.2)
+        try:
+            srv.accept()[0].close()
+            dialled = True
+        except OSError:
+            dialled = False
+        srv.close()
+        return r.returncode, t, dialled
+
+    def test_a_silent_phone_costs_its_budget_and_no_more(self):
+        rc, t, dialled = self.probe("budget=0.5")
+        self.assertEqual((1, True), (rc, dialled))
+        self.assertGreater(t, 0.5)
+        self.assertLess(t, 2)                    # python's start-up on a loaded runner; far from 4
+
+    def test_the_default_is_still_four_seconds(self):
+        rc, t, _ = self.probe()
+        self.assertEqual(1, rc)
+        self.assertGreater(t, 4)
+        self.assertLess(t, 6)
+
+    def test_a_phone_that_answers_passes_whatever_the_budget(self):
+        self.assertEqual(0, self.probe("budget=1.5", blob=BLOB)[0])
+
+    def test_a_budget_that_is_not_one_skips_the_phone_without_dialling(self):
+        for bad in ("budget=", "budget=0", "budget=0.0", "budget=4.1", "budget=99", "budget=-1", "budget=nan",
+                    "budget=1e0", "budget=1.5.1", "budget=.", "budget=1 ", "1.5", "bogus=1"):
+            rc, _, dialled = self.probe(bad)
+            self.assertEqual((1, False), (rc, dialled), bad)
 
 
 if __name__ == "__main__":
