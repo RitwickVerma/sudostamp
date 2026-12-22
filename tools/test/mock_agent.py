@@ -31,6 +31,7 @@ supported distribution, in CI, with no phone and no finger.
 """
 import argparse
 import base64
+import ipaddress
 import os
 import socket
 import struct
@@ -126,7 +127,8 @@ def main():
     # test can write it late). Without it, the QR messages are refused like an unarmed phone.
     ap.add_argument("--qr-secret-file")
     a = ap.parse_args()
-    if a.host not in ("127.0.0.1", "::1", "localhost"):
+    # Any loopback address: 127.0.0.2 stands in for the phone's second (tailnet) address.
+    if a.host != "localhost" and not ipaddress.ip_address(a.host).is_loopback:
         sys.exit("mock_agent binds loopback only")
 
     srv = socket.socket(socket.AF_INET6 if ":" in a.host else socket.AF_INET, socket.SOCK_STREAM)
@@ -300,12 +302,24 @@ def main():
         finally:
             c.close()
 
+    def hold(c):
+        # How long the other side waited is what a test of the probe's budget measures.
+        t = time.monotonic()
+        c.settimeout(600)
+        try:
+            while c.recv(4096):
+                pass
+        except OSError:
+            pass
+        print("stall: released after %.2f s" % (time.monotonic() - t), flush=True)
+        c.close()
+
     while True:
         c, _ = srv.accept()
         if mode() == "stall":
             # Accept, never answer: the connection is simply left hanging.
             print("stall: holding a connection", flush=True)
-            threading.Thread(target=lambda x: (time.sleep(600), x.close()), args=(c,), daemon=True).start()
+            threading.Thread(target=hold, args=(c,), daemon=True).start()
             continue
         # One thread per connection: a stalled SIGN_REQUEST must not hold up the next sudo.
         threading.Thread(target=serve, args=(c,), daemon=True).start()
