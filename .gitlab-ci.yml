@@ -157,6 +157,9 @@ hygiene:
     # must say, and -- online, here only -- that pam_rssh's Cargo.lock at the commit tools/install.sh
     # pins is still the file whose SHA-256 sbom.py pins.
     - SUDOSTAMP_ONLINE=1 python3 -I tools/test/test_sbom.py && rm -rf tools/test/__pycache__ tools/__pycache__
+    # The release build job's script, against stand-ins for Gradle, makepkg and GitLab (output
+    # names, hashes.txt), and the comparison that gates it (scripts/release-agree.sh).
+    - tools/test/test_release_build.sh
 
 # The host side, end to end, on every supported Linux family: tools/install.sh installs
 # pam_rssh (packaged or built from the pinned commit), pins the key of a mock phone
@@ -279,6 +282,60 @@ site:
 
 .release_tag: &release_tag
   if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
+
+# The build half of releasing from the tag pipeline: everything a release publishes, UNSIGNED, built
+# twice by scripts/release-build.sh -- build-a on the usual runner, build-b on a second one (tag
+# `release-build`, which must be registered or tag pipelines wait for ever) -- and `agree` fails
+# unless the two hashes.txt are identical. No key, no secret, no CI/CD variable, nothing published;
+# signing stays with release.sh. No cache: a cache written by a branch job must not reach a release
+# build. makepkg (for .SRCINFO) is not in the JDK image; its package is split differently between
+# Debian releases, hence the two steps.
+.build_unsigned:
+  stage: test
+  extends: .sdk_setup
+  cache: []
+  variables:
+    GIT_DEPTH: 0
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
+    - *release_tag
+  script:
+    - export DEBIAN_FRONTEND=noninteractive
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl git pacman-package-manager >/dev/null
+    - command -v makepkg >/dev/null || apt-get install -y -qq --no-install-recommends makepkg >/dev/null
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+    - scripts/release-build.sh "${CI_COMMIT_TAG#v}"
+    # One directory per builder, so that `agree` gets both.
+    - mv dist-unsigned "dist-unsigned-${CI_JOB_NAME#build-}"
+  artifacts:
+    paths:
+      - dist-unsigned-*/
+    expire_in: 1 month
+
+build-a:
+  extends: .build_unsigned
+
+build-b:
+  extends: .build_unsigned
+  tags: [release-build]
+
+agree:
+  stage: verify
+  image: debian:stable-slim@sha256:a64d9dbf633e2a2503afac76be521dc25d9b5765150b30d31a3914d4ae969cab
+  cache: []
+  before_script: []
+  needs:
+    - job: build-a
+      artifacts: true
+    - job: build-b
+      artifacts: true
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
+    - *release_tag
+  script:
+    - scripts/release-agree.sh dist-unsigned-a/hashes.txt dist-unsigned-b/hashes.txt
 
 # Versions, store notes, dated changelog, listing: seconds, so a tag on the wrong commit fails
 # before anything slow starts. Also on release/* branches, so the merge request shows it.

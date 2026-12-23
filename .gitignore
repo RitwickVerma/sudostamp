@@ -34,8 +34,9 @@ captures/
 __pycache__/
 *.pyc
 
-# Release outputs (scripts/bundle-host.sh, CI)
+# Release outputs (scripts/bundle-host.sh, scripts/release-build.sh, CI)
 dist/
+dist-unsigned*/
 
 # Rust (desktop/)
 desktop/target/

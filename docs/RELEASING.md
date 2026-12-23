@@ -127,6 +127,15 @@ existing daily `channels` schedule is untouched (it runs `channels` only).
 By hand: `scripts/verify-reproducible.sh X.Y.Z` (needs JDK 17, the SDK and `pip install apksigcopier`);
 add `VERIFY_RELEASE_FILES=1` for the signed-listing checks.
 
+### The unsigned build on the tag pipeline
+
+A `vX.Y.Z` tag pipeline also builds everything a release publishes, unsigned
+(`scripts/release-build.sh X.Y.Z` -> `dist-unsigned/` and its `hashes.txt`), twice: job `build-a` on
+the usual runner, `build-b` on a second runner tagged `release-build`. Job `agree` fails, showing the
+differing lines, unless the two `hashes.txt` are identical. Nothing is signed or published, and
+signing and publishing above are unchanged. **Register the `release-build` runner before tagging:**
+without it `build-b` stays pending, the pipeline never succeeds, and `ship` gives up after an hour.
+
 ## 3. Signing without publishing (dry run)
 
 ```sh
