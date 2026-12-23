@@ -1,6 +1,6 @@
 # shellcheck shell=bash
-# Steps shared by release.sh, publish-aur.sh and release-build.sh, so that what the tag pipeline
-# builds (and two builders compare) is made by the same commands as what gets signed and published.
+# Steps shared by release.sh, publish-aur.sh, release-build.sh and release-srcinfo.sh, so that what
+# the tag pipeline builds is made by the same commands as what release.sh signs and publishes.
 # Sourced, never run. The caller has `set -euo pipefail`, its own die(), and is at the top of the
 # tree. No step here signs, publishes or reads a secret.
 # shellcheck disable=SC2034  # the variables set here are read by the scripts that source this file
@@ -23,12 +23,15 @@ build_unsigned_release() {
   [ -f "$UNSIGNED_APK" ] && [ -f "$UNSIGNED_AAB" ] || die "the release build left no APK or bundle"
 }
 
+# GitLab's archive of the tag: what both PKGBUILDs download.
+aur_url() { echo "https://gitlab.com/ritwick7/sudostamp/-/archive/v$1/sudostamp-v$1.tar.gz"; }
+
 # aur_source VERSION WORKDIR: GitLab's archive of the tag -> WORKDIR/src.tar.gz, its SHA-256 in $sum.
 # The archive the AUR will build is GitLab's, not ours: it must hold exactly the tagged tree
 # (same files, same bytes) before its checksum is pinned for every user.
 aur_source() {
   local version=$1 w=$2
-  local url="https://gitlab.com/ritwick7/sudostamp/-/archive/v$version/sudostamp-v$version.tar.gz"
+  local url; url=$(aur_url "$version")
   curl -fsSL "$url" -o "$w/src.tar.gz" || die "cannot download $url (is v$version tagged?)"
   sum="$(sha256sum < "$w/src.tar.gz" | cut -d' ' -f1)"
   git fetch -q origin "refs/tags/v$version:refs/tags/v$version" 2>/dev/null || true
@@ -44,7 +47,7 @@ aur_pkgbuild() {
   sed -i "s/^pkgver=.*/pkgver=$3/; s/^pkgrel=.*/pkgrel=1/; s/^sha256sums=.*/sha256sums=('$4')/" "$2"
 }
 
-# .SRCINFO for the PKGBUILD in the current directory. MAKEPKG is an array so that release-build.sh
+# .SRCINFO for the PKGBUILD in the current directory. MAKEPKG is an array so that release-srcinfo.sh
 # can drop privileges in a CI container, where makepkg would otherwise be root.
 MAKEPKG=(makepkg)
 aur_srcinfo() { "${MAKEPKG[@]}" --printsrcinfo > .SRCINFO; }

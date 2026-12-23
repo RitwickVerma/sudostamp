@@ -127,16 +127,19 @@ existing daily `channels` schedule is untouched (it runs `channels` only).
 By hand: `scripts/verify-reproducible.sh X.Y.Z` (needs JDK 17, the SDK and `pip install apksigcopier`);
 add `VERIFY_RELEASE_FILES=1` for the signed-listing checks.
 
-### The unsigned build on the tag pipeline
+### From the tag pipeline (CT120)
 
-A `vX.Y.Z` tag pipeline also builds everything a release publishes, unsigned
-(`scripts/release-build.sh X.Y.Z` -> `dist-unsigned/` and its `hashes.txt`), twice: job `build-a` on
-the usual runner, `build-b` on a second runner tagged `release-build`. Job `agree` fails, showing the
-differing lines, unless the two `hashes.txt` are identical. Nothing is signed or published, and
-signing and publishing above are unchanged. **Register the `release-build` runner before tagging:**
-without it `build-b` stays pending, the pipeline never succeeds, and `ship` gives up after an hour.
-The jobs upload `dist-a/` and `dist-b/`. All three share `resource_group: release`, so they run one
-at a time, across tag pipelines too: a stuck one holds up the others until it is cancelled.
+A `vX.Y.Z` tag pipeline builds everything unsigned (`build-a-srcinfo`, `build-a` -> `dist-a/`). The
+**manual** job `sign` (CT120; `scripts/run-ci-job.sh vX.Y.Z sign 180`, or the play button) runs
+`rr-sign`, which builds the same files itself, refuses unless they match `build-a`, asks the phone,
+signs, and updates the AUR and Play; `publish-gitlab` then creates the GitLab Release. Approve only
+if the computer is release-runner and the version is the one you asked for. The tag must be
+master's head, and `sign` does not wait for the other jobs: see them green first. These releases
+carry no SBOMs.
+
+**`scripts/release.sh ship` (above) still works and stays the fallback until two CI releases have
+succeeded.** Keep its keys until then. Use one path per version: do not play `sign` for a tag that
+`ship` is releasing.
 
 ## 3. Signing without publishing (dry run)
 

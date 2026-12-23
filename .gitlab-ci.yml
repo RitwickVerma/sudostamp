@@ -131,7 +131,7 @@ hygiene:
   cache: []
   script:
     - export DEBIAN_FRONTEND=noninteractive
-    - apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates git python3 python3-cryptography openssl shellcheck >/dev/null
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates git python3 python3-cryptography python3-yaml openssh-client openssl shellcheck >/dev/null
     - git config --global --add safe.directory "$CI_PROJECT_DIR"
     - python3 tools/check-secrets.py --all
     # Every script the docs tell people to run directly must be executable in git: a mode of
@@ -157,9 +157,10 @@ hygiene:
     # must say, and -- online, here only -- that pam_rssh's Cargo.lock at the commit tools/install.sh
     # pins is still the file whose SHA-256 sbom.py pins.
     - SUDOSTAMP_ONLINE=1 python3 -I tools/test/test_sbom.py && rm -rf tools/test/__pycache__ tools/__pycache__
-    # The release build job's script, against stand-ins for Gradle, makepkg and GitLab (output
-    # names, hashes.txt), and the comparison that gates it (scripts/release-agree.sh).
+    # The tag pipeline's release scripts against stand-ins for Gradle, makepkg and GitLab: the file
+    # names rr-sign expects, what publish-gitlab refuses, and the sign job's own lines.
     - tools/test/test_release_build.sh
+    - tools/test/test_release_publish.sh
 
 # The host side, end to end, on every supported Linux family: tools/install.sh installs
 # pam_rssh (packaged or built from the pinned commit), pins the key of a mock phone
@@ -283,17 +284,14 @@ site:
 .release_tag: &release_tag
   if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
 
-# The build half of releasing from the tag pipeline: everything a release publishes, UNSIGNED, built
-# twice by scripts/release-build.sh -- build-a on the usual runner, build-b on a second one (tag
-# `release-build`, which must be registered or tag pipelines wait for ever) -- and `agree` fails
-# unless the two hashes.txt are identical. No key, no secret, no CI/CD variable, nothing published;
-# signing stays with release.sh. No cache: a cache written by a branch job must not reach a release
-# build. makepkg (for .SRCINFO) is not in the JDK image; its package is split differently between
-# Debian releases, hence the two steps.
-.build_unsigned:
+# ---- the tag pipeline's half of a release (docs/RELEASING.md "From the tag pipeline")
+# build-a-srcinfo + build-a: everything a release publishes, UNSIGNED. rr-sign on CT120 builds the
+# same files itself and signs only if build-a's are byte for byte equal, so their names and the
+# `dist-a/` path are a contract with it (homelab-infra proxmox/release-runner). No key, no CI/CD
+# variable, nothing published. No cache: a cache written by a branch job must not reach a release
+# build.
+.release_build:
   stage: test
-  resource_group: release
-  extends: .sdk_setup
   cache: []
   variables:
     GIT_DEPTH: 0
@@ -301,44 +299,93 @@ site:
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
       when: never
     - *release_tag
+
+# .SRCINFO from makepkg in the SAME image rr-sign uses (its config `aur_image`): change both together.
+build-a-srcinfo:
+  extends: .release_build
+  image: archlinux:base-20261122.0.629543@sha256:375a401bb3c6376b37f40b6dfa25067db37ec78d0b7af67ae6315f43a0184a9d
+  before_script: []
   script:
-    - export DEBIAN_FRONTEND=noninteractive
-    - apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl git pacman-package-manager >/dev/null
-    - command -v makepkg >/dev/null || apt-get install -y -qq --no-install-recommends makepkg >/dev/null
-    - git config --global --add safe.directory "$CI_PROJECT_DIR"
-    - scripts/release-build.sh "${CI_COMMIT_TAG#v}"
-    # dist-a/ and dist-b/: equal artifact paths would overwrite each other in `agree`.
-    - mv dist-unsigned "dist-${CI_JOB_NAME#build-}"
+    - scripts/release-srcinfo.sh "${CI_COMMIT_TAG#v}"
   artifacts:
     paths:
-      - dist-a/
-      - dist-b/
+      - dist-srcinfo/
     expire_in: 1 month
 
 build-a:
-  extends: .build_unsigned
-
-build-b:
-  extends: .build_unsigned
-  tags: [release-build]
-
-agree:
-  stage: verify
+  extends: [.sdk_setup, .release_build]
   resource_group: release
+  needs:
+    - job: build-a-srcinfo
+      artifacts: true
+  script:
+    - export DEBIAN_FRONTEND=noninteractive
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl git >/dev/null
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+    - scripts/release-build.sh "${CI_COMMIT_TAG#v}"
+  artifacts:
+    paths:
+      - dist-a/
+    expire_in: 1 month
+
+# CT120's shell runner. Its one privileged command is rr-sign, which trusts nothing from this job:
+# it resolves the tag, builds, compares with build-a, and asks the owner's phone before it signs.
+# Then the signed files are copied out (exit 3: signed, but the AUR or Play failed). No checkout.
+# MANUAL, and allowed not to run, while `release.sh ship` is the fallback: ship waits for the tag
+# pipeline to be green, and an automatic sign job would ask the phone on every tag and turn the
+# pipeline red when nobody answers. Play it for a CI release.
+sign:
+  stage: verify
+  tags: [release-sign]
+  resource_group: release
+  interruptible: false
+  timeout: 3h
+  cache: []
+  before_script: []
+  variables:
+    GIT_STRATEGY: none
+  needs:
+    - job: build-a
+      artifacts: false
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
+    - <<: *release_tag
+      when: manual
+      allow_failure: true
+  script:
+    # The runner reuses this directory: nothing from an earlier tag may be passed on.
+    - rm -rf dist-signed && mkdir dist-signed
+    - |
+      rc=0
+      sudo -n -u signer /usr/local/sbin/rr-sign sudostamp "${CI_COMMIT_TAG#v}" "$CI_PIPELINE_ID" || rc=$?
+      if [ "$rc" = 0 ] || [ "$rc" = 3 ]; then cp /var/lib/rr-out/"${CI_COMMIT_TAG#v}"/* dist-signed/; fi
+      exit "$rc"
+  artifacts:
+    when: always
+    paths:
+      - dist-signed/
+    expire_in: 1 month
+
+# The signed files (public anyway) onto the GitLab Release, with the job's own token.
+publish-gitlab:
+  stage: verify
   image: debian:stable-slim@sha256:a64d9dbf633e2a2503afac76be521dc25d9b5765150b30d31a3914d4ae969cab
+  resource_group: release
+  interruptible: false
   cache: []
   before_script: []
   needs:
-    - job: build-a
-      artifacts: true
-    - job: build-b
+    - job: sign
       artifacts: true
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
       when: never
     - *release_tag
   script:
-    - scripts/release-agree.sh dist-a/hashes.txt dist-b/hashes.txt
+    - export DEBIAN_FRONTEND=noninteractive
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl openssh-client python3 >/dev/null
+    - scripts/publish-gitlab.sh "${CI_COMMIT_TAG#v}" dist-signed
 
 # Versions, store notes, dated changelog, listing: seconds, so a tag on the wrong commit fails
 # before anything slow starts. Also on release/* branches, so the merge request shows it.
