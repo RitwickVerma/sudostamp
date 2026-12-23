@@ -292,6 +292,7 @@ site:
 # Debian releases, hence the two steps.
 .build_unsigned:
   stage: test
+  resource_group: release
   extends: .sdk_setup
   cache: []
   variables:
@@ -306,11 +307,12 @@ site:
     - command -v makepkg >/dev/null || apt-get install -y -qq --no-install-recommends makepkg >/dev/null
     - git config --global --add safe.directory "$CI_PROJECT_DIR"
     - scripts/release-build.sh "${CI_COMMIT_TAG#v}"
-    # One directory per builder, so that `agree` gets both.
-    - mv dist-unsigned "dist-unsigned-${CI_JOB_NAME#build-}"
+    # dist-a/ and dist-b/: equal artifact paths would overwrite each other in `agree`.
+    - mv dist-unsigned "dist-${CI_JOB_NAME#build-}"
   artifacts:
     paths:
-      - dist-unsigned-*/
+      - dist-a/
+      - dist-b/
     expire_in: 1 month
 
 build-a:
@@ -322,6 +324,7 @@ build-b:
 
 agree:
   stage: verify
+  resource_group: release
   image: debian:stable-slim@sha256:a64d9dbf633e2a2503afac76be521dc25d9b5765150b30d31a3914d4ae969cab
   cache: []
   before_script: []
@@ -335,7 +338,7 @@ agree:
       when: never
     - *release_tag
   script:
-    - scripts/release-agree.sh dist-unsigned-a/hashes.txt dist-unsigned-b/hashes.txt
+    - scripts/release-agree.sh dist-a/hashes.txt dist-b/hashes.txt
 
 # Versions, store notes, dated changelog, listing: seconds, so a tag on the wrong commit fails
 # before anything slow starts. Also on release/* branches, so the merge request shows it.

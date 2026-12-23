@@ -36,7 +36,9 @@ __pycache__/
 
 # Release outputs (scripts/bundle-host.sh, scripts/release-build.sh, CI)
 dist/
-dist-unsigned*/
+dist-unsigned/
+dist-a/
+dist-b/
 
 # Rust (desktop/)
 desktop/target/

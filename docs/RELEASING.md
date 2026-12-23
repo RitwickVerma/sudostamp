@@ -135,6 +135,8 @@ the usual runner, `build-b` on a second runner tagged `release-build`. Job `agre
 differing lines, unless the two `hashes.txt` are identical. Nothing is signed or published, and
 signing and publishing above are unchanged. **Register the `release-build` runner before tagging:**
 without it `build-b` stays pending, the pipeline never succeeds, and `ship` gives up after an hour.
+The jobs upload `dist-a/` and `dist-b/`. All three share `resource_group: release`, so they run one
+at a time, across tag pipelines too: a stuck one holds up the others until it is cancelled.
 
 ## 3. Signing without publishing (dry run)
 
