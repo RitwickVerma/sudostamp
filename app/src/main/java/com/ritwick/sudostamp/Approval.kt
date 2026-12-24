@@ -40,6 +40,8 @@ class Approval(
     /** Set when [client] is not an address this computer is known by ([Hosts.expectedFrom]):
      *  the address it is known by, shown in the warning. */
     val expectedFrom: String? = null,
+    /** It came in as a pinned tailnet peer ([Net.Way.TAILNET]): the screen says so. */
+    val tailnet: Boolean = false,
 ) {
     /** What the approval screen warns about, most serious first; null for none. */
     enum class Warning { LEGACY, OTHER_ADDRESS, NEW_COMPUTER }

@@ -216,7 +216,7 @@ class HistoryTest {
         assertEquals(Refusal.entries.size, Refusal.entries.map { it.code }.toSet().size)
         // Renumbering these would reinterpret every phone's existing history.
         assertEquals(listOf("a", "d", "n", "t", "c", "r"), Verdict.entries.map { it.code })
-        assertEquals(listOf("k", "c", "l", "g", "q", "w", "h", "b", "p"), Refusal.entries.map { it.code })
+        assertEquals(listOf("k", "c", "l", "g", "q", "w", "h", "b", "p", "t"), Refusal.entries.map { it.code })
     }
 
     @Test

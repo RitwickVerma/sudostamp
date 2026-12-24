@@ -1,6 +1,7 @@
 package com.ritwick.sudostamp
 
 import android.content.Context
+import java.net.InetAddress
 import java.util.Base64
 
 /**
@@ -36,7 +37,22 @@ data class Host(
     /** The address its last approved request came from; empty until one is approved. With
      *  [pairedFrom], the addresses a request in its name is expected from ([Hosts.expectedFrom]). */
     val seenFrom: String = "",
+    /** Its tailnet addresses, pinned at pairing and only if the person turned that on: the only
+     *  addresses it is served from over a VPN ([Net.admit]). Empty for none. */
+    val tailnet: List<InetAddress> = emptyList(),
+    /** This phone's OWN tailnet addresses in that same pairing: the only ones the pins above count
+     *  on ([pinnedAt]). Empty means no pin counts. */
+    val tailnetOwn: List<InetAddress> = emptyList(),
 ) {
+    /**
+     * The pins that count for a connection that arrived at this phone's address [local]: all of them
+     * when it is the address the phone had when this computer was paired, otherwise none. The Tailscale
+     * app can be switched to another account, whose administrator hands out the same range: there the
+     * pinned address is some other node, and the phone normally has another address of its own.
+     */
+    fun pinnedAt(local: InetAddress): List<InetAddress> =
+        if (tailnetOwn.any { it.address.contentEquals(local.address) }) tailnet else emptyList()
+
     /** [hostKey] as bytes, or null when there is none or it is not a P-256 point. */
     fun hostKeyBytes(): ByteArray? = hostKey?.let { k ->
         runCatching { Base64.getDecoder().decode(k).also { Hpke.publicKey(it) } }.getOrNull()
@@ -77,31 +93,47 @@ object Hosts {
     }
 
     /** A request from [id], sent from [client], was approved: trusts it and records [client].
-     *  True if it was pending. */
+     *  [tailnet]: it came in by the tailnet rule ([Reach.tailnet]). True if it was pending. */
     @Synchronized
-    fun approvedFrom(ctx: Context, id: String, client: String): Boolean {
-        val (list, wasPending) = approved(all(ctx), id, client)
+    fun approvedFrom(ctx: Context, id: String, client: String, tailnet: Boolean = false): Boolean {
+        val (list, wasPending) = approved(all(ctx), id, client, tailnet)
         save(ctx, list)
         return wasPending
     }
 
     /** [list] after an approval for [id] from [client], and whether [id] was pending. */
-    fun approved(list: List<Host>, id: String, client: String): Pair<List<Host>, Boolean> {
+    fun approved(list: List<Host>, id: String, client: String, tailnet: Boolean = false): Pair<List<Host>, Boolean> {
         val h = list.firstOrNull { it.id == id } ?: return Pair(list, false)
-        return Pair(list.map { if (it.id == id) it.copy(confirmed = true, seenFrom = client) else it }, !h.confirmed)
+        // A pinned tailnet address is expected there anyway: recording it would only make the LAN
+        // address the computer was last seen at look new again.
+        val seen = if (tailnet && pinned(h, client)) h.seenFrom else client
+        return Pair(list.map { if (it.id == id) it.copy(confirmed = true, seenFrom = seen) else it }, !h.confirmed)
     }
+
+    private fun pinned(h: Host, client: String) = h.tailnet.any { Net.peerText(it) == client }
+
+    /** Every pinned tailnet address, of any computer, that counts at this phone's address [local]. */
+    fun pins(list: List<Host>, local: InetAddress): List<InetAddress> = list.flatMap { it.pinnedAt(local) }
+
+    /** Stops serving [id] over the tailnet. Only pairing again can turn it back on. */
+    @Synchronized
+    fun unpin(ctx: Context, id: String) = save(ctx, unpinned(all(ctx), id))
+
+    fun unpinned(list: List<Host>, id: String): List<Host> =
+        list.map { if (it.id == id) it.copy(tailnet = emptyList(), tailnetOwn = emptyList()) else it }
 
     /**
      * Null when a request in [h]'s name from [client] comes from an address that computer is
-     * known by (the one it paired from, or its last approved request's); otherwise that
-     * address, to show beside [client]. Anything on the LAN can learn a paired computer's key
+     * known by (the one it paired from, its last approved request's, or, only when the connection
+     * came in by the tailnet rule ([tailnet]), one pinned for it: on a Wi-Fi network that uses the
+     * same range, that address is anyone's); otherwise that address, to show beside [client]. Anything on the LAN can learn a paired computer's key
      * (the phone lists them) and ask in its name, so the address is the one hint the person
      * has. Advisory, never a refusal: a computer that changed address must still get sudo.
      * The pre-1.4 entry has no address and carries its own warning.
      */
-    fun expectedFrom(h: Host, client: String): String? = when {
+    fun expectedFrom(h: Host, client: String, tailnet: Boolean = false): String? = when {
         h.pairedFrom.isEmpty() && h.seenFrom.isEmpty() -> null
-        client == h.pairedFrom || client == h.seenFrom -> null
+        client == h.pairedFrom || client == h.seenFrom || (tailnet && pinned(h, client)) -> null
         else -> h.seenFrom.ifEmpty { h.pairedFrom }
     }
 
@@ -146,20 +178,35 @@ object Hosts {
             h.id, h.pairedAt.toString(), if (h.confirmed) "1" else "0",
             b64e.encodeToString(h.label.toByteArray()), b64e.encodeToString(h.pairedFrom.toByteArray()),
         ).plus(
-            if (h.seenFrom.isEmpty()) listOfNotNull(h.hostKey)
+            if (h.seenFrom.isEmpty() && !tailnet(h)) listOfNotNull(h.hostKey)
             else listOf(h.hostKey ?: "", b64e.encodeToString(h.seenFrom.toByteArray()))
+        ).plus(
+            if (!tailnet(h)) emptyList() else listOf(h.tailnet, h.tailnetOwn).map { b64e.encodeToString(Tailnet.encode(it)) }
         ).joinToString("\t")
     }
 
+    /** One without the other serves nobody, so it is not kept. */
+    private fun tailnet(h: Host) = h.tailnet.isNotEmpty() && h.tailnetOwn.isNotEmpty()
+
+    /** Field [i] as tailnet addresses; absent or damaged is none. */
+    private fun addresses(f: List<String>, i: Int): List<InetAddress> =
+        f.getOrNull(i)?.let { t -> runCatching { Tailnet.decode(b64d.decode(t)) }.getOrNull() } ?: emptyList()
+
     /** Lines that do not parse are skipped: a damaged entry must not take the others with it.
-     *  Five fields (paired before 2.0, or without a host key), six (the host key, Base64) or
-     *  seven (the host key or empty, then the last approved address, Base64). */
+     *  Five fields (paired before 2.0, or without a host key), six (the host key, Base64), seven
+     *  (the host key or empty, then the last approved address, Base64, or empty) or nine (then the
+     *  pinned tailnet addresses and this phone's own from that pairing, each [Tailnet.encode]d,
+     *  Base64). Pins that are damaged, or without the phone's own addresses (eight fields: only
+     *  builds from before the release wrote those), are no pins. */
     fun decode(s: String): List<Host> = s.lineSequence().mapNotNull { line ->
         val f = line.split('\t')
-        if (f.size !in 5..7 || !validId(f[0])) return@mapNotNull null
+        if (f.size !in 5..9 || !validId(f[0])) return@mapNotNull null
         runCatching {
+            val pins = addresses(f, 7); val own = addresses(f, 8)
+            val both = pins.isNotEmpty() && own.isNotEmpty()
             Host(f[0], String(b64d.decode(f[3])), f[1].toLong(), f[2] == "1", String(b64d.decode(f[4])),
-                f.getOrNull(5)?.takeIf { it.isNotEmpty() }, f.getOrNull(6)?.let { String(b64d.decode(it)) } ?: "")
+                f.getOrNull(5)?.takeIf { it.isNotEmpty() }, f.getOrNull(6)?.let { String(b64d.decode(it)) } ?: "",
+                if (both) pins else emptyList(), if (both) own else emptyList())
         }.getOrNull()
     }.toList()
 

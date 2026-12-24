@@ -169,7 +169,8 @@ class AgentService : Service() {
         fun confirmPairing(ctx: Context): Boolean {
             val c = pairing.confirm() ?: return false
             val h = c.hostKey?.let { java.util.Base64.getEncoder().encodeToString(it) }
-            Hosts.add(ctx, Host(c.id, c.label ?: "a computer", System.currentTimeMillis(), false, c.client, h))
+            Hosts.add(ctx, Host(c.id, c.label ?: "a computer", System.currentTimeMillis(), false, c.client, h,
+                tailnet = c.tailnet, tailnetOwn = c.tailnetOwn))
             Log.i(TAG, "pairing: ${c.client} paired as ${c.id} (pending its first approval)")
             return true
         }
@@ -435,22 +436,29 @@ class AgentService : Service() {
     }
 
     /** Who is on the other end of one connection, and where they reached us. */
-    private class Conn(val id: Long, val client: String, val local: java.net.InetAddress, val localPort: Int) {
+    private class Conn(
+        val id: Long, val client: String, val local: java.net.InetAddress, val localPort: Int,
+        /** What it may do, by how it came in. */
+        val reach: Reach,
+    ) {
         /** This connection's secret exchange: one hello, at most one request. */
-        val secret = SecretGate()
+        val secret = SecretGate(reach)
     }
 
     private fun handle(s: Socket, l: Listener) {
-        val client = Net.hostPort(s.inetAddress, s.port).substringBeforeLast(':')
-        // LAN-only is enforced here, not just assumed. The socket binds every interface: the
-        // peer must be on the Wi-Fi or Ethernet subnet the connection arrived on (Net.allowedPeer),
-        // so neither the internet, a carrier's network nor a VPN can post an approval prompt.
-        if (!Net.allowedPeer(s.localAddress, s.inetAddress, Net.lanPrefixes(this), debuggable(this))) {
-            Log.w(TAG, "refusing $client: not on this phone's Wi-Fi or Ethernet subnet")
+        val client = Net.peerText(s.inetAddress)
+        // Who may talk to us is enforced here, not just assumed. The socket binds every interface:
+        // the peer must be on the Wi-Fi or Ethernet subnet the connection arrived on, or be the exact
+        // tailnet address the person pinned for a computer (Net.admit). So neither the internet, a
+        // carrier's network nor anything else on a VPN can post an approval prompt.
+        val way = Net.admit(s.localAddress, s.inetAddress, Net.lanPrefixes(this), debuggable(this),
+            { Net.vpnPrefixes(this) }, { Hosts.pins(Hosts.all(this), s.localAddress) })
+        if (way == null) {
+            Log.w(TAG, "refusing $client: not on this phone's Wi-Fi or Ethernet subnet, nor pinned")
             remember(Verdict.REFUSED, Refusal.OUTSIDE_LAN, null, "", client)
             return
         }
-        val conn = Conn(connections.incrementAndGet(), client, s.localAddress, s.localPort)
+        val conn = Conn(connections.incrementAndGet(), client, s.localAddress, s.localPort, Reach(way, s.inetAddress, s.localAddress))
         val out = s.getOutputStream()
         val input = DeadlineInput(
             s, s.getInputStream(), SystemClock.elapsedRealtimeNanos() + CONNECTION_BUDGET_MS * 1_000_000
@@ -497,7 +505,7 @@ class AgentService : Service() {
 
         when (r.type()) {
             AgentProtocol.SSH2_AGENTC_REQUEST_IDENTITIES -> {
-                val blobs = Hosts.all(this).mapNotNull { Keys.blob(Keys.aliasFor(it.id)) }
+                val blobs = conn.reach.visible(Hosts.all(this)).mapNotNull { Keys.blob(Keys.aliasFor(it.id)) }
                 AgentProtocol.writeFrame(out, AgentProtocol.identitiesAnswer(blobs, "sudostamp"))
                 Log.i(TAG, "identities requested by $client (${blobs.size})")
             }
@@ -513,7 +521,7 @@ class AgentService : Service() {
                 val seen = contextBox.take(client, SystemClock.elapsedRealtime())
 
                 val host = Hosts.all(this).firstOrNull { Keys.blob(Keys.aliasFor(it.id))?.contentEquals(keyBlob) == true }
-                val why = AgentProtocol.refusalKind(host != null, data) ?: limiter.check(host!!.id)
+                val why = conn.reach.refusal(host) ?: AgentProtocol.refusalKind(host != null, data) ?: limiter.check(host!!.id)
                 if (why != null) {
                     Log.w(TAG, "${AgentProtocol.refusal(host != null, data) ?: limiter.refusal(host!!.id) ?: why} (from $client)")
                     // Refused unprompted: the user never saw it, so the history is where it shows.
@@ -530,7 +538,7 @@ class AgentService : Service() {
                     newRequestId(), Keys.newSigner(Keys.aliasFor(host.id)), data,
                     host.id, host.label, host.confirmed, client, System.currentTimeMillis(),
                     seen?.text, seen?.conflicted == true,
-                    expectedFrom = Hosts.expectedFrom(host, client),
+                    expectedFrom = Hosts.expectedFrom(host, client, conn.reach.tailnet), tailnet = conn.reach.tailnet,
                 )
                 val waitStart = SystemClock.elapsedRealtimeNanos()
                 val der = askUser(p)
@@ -546,13 +554,20 @@ class AgentService : Service() {
                 limiter.approved()
                 AgentProtocol.writeFrame(out, AgentProtocol.signResponse(SshSig.signatureBlob(der)))
                 Log.i(TAG, "signed via biometric for ${host.id}")
-                if (Hosts.approvedFrom(this, host.id, client)) Log.i(TAG, "${host.id} approved for the first time: trusted")
+                if (Hosts.approvedFrom(this, host.id, client, conn.reach.tailnet)) Log.i(TAG, "${host.id} approved for the first time: trusted")
                 return waited
             }
 
             AgentProtocol.SSH2_AGENTC_EXTENSION -> {
                 r.skipType()
                 val name = String(r.blob(), Charsets.US_ASCII)
+                if (!conn.reach.allows(name)) {
+                    // Before the pairing session sees it: a tailnet peer can neither pair nor
+                    // interrupt a pairing.
+                    Log.w(TAG, "refusing an extension over the tailnet from $client")
+                    AgentProtocol.writeFrame(out, AgentProtocol.failure())
+                    return 0
+                }
                 if (name == SecretProtocol.EXT_HELLO) {
                     AgentProtocol.writeFrame(out, secretHello(r, conn))
                     return 0
@@ -653,7 +668,8 @@ class AgentService : Service() {
             return 0
         }
         val (host, q, t) = (v as SecretGate.Ask.Ok).let { Triple(it.host, it.request, it.t) }
-        limiter.check(host.id)?.let { why ->
+        // The pin again, as stored now: it may have been turned off since the hello.
+        (conn.reach.refusal(Hosts.byId(this, host.id)) ?: limiter.check(host.id))?.let { why ->
             remember(Verdict.REFUSED, why, host.id, host.label, client, secret = "")
             AgentProtocol.writeFrame(out, AgentProtocol.failure())
             return 0
@@ -661,7 +677,7 @@ class AgentService : Service() {
         val p = Approval(
             newRequestId(), Keys.newSigner(Keys.aliasFor(host.id)), ByteArray(0),
             host.id, host.label, host.confirmed, client, System.currentTimeMillis(),
-            context = q.why, secret = Approval.SecretAsk(q.name, t, q.pkR),
+            context = q.why, secret = Approval.SecretAsk(q.name, t, q.pkR), tailnet = conn.reach.tailnet,
         )
         val waitStart = SystemClock.elapsedRealtimeNanos()
         val der = askUser(p)
@@ -680,7 +696,7 @@ class AgentService : Service() {
         limiter.approved()
         AgentProtocol.writeFrame(out, SecretProtocol.answerFrame(a!!, der!!))
         Log.i(TAG, "secret sent to ${host.id}")
-        if (Hosts.approvedFrom(this, host.id, client)) Log.i(TAG, "${host.id} approved for the first time: trusted")
+        if (Hosts.approvedFrom(this, host.id, client, conn.reach.tailnet)) Log.i(TAG, "${host.id} approved for the first time: trusted")
         return waited
     }
 
@@ -698,6 +714,20 @@ class AgentService : Service() {
                 val c = pairing.commit(client, conn.id, label, dialled, stable, ::newPairingKey)
                 Log.i(TAG, if (c != null) "pairing: commit from $client" else "pairing: commit from $client refused")
                 if (c != null) AgentProtocol.success(c) else AgentProtocol.failure()
+            }
+            Pairing.EXT_COMMIT_V4 -> {
+                val label = Pairing.parseCommitV4(r)
+                val dialled = Net.endpoint(conn.local, conn.localPort)
+                val stable = Net.endpoint(Net.stable() ?: conn.local, PORT)
+                val c = if (label != null) pairing.commitV4(client, conn.id, label, dialled, stable, ownTailnet(), ::newPairingKey)
+                else { pairing.malformedCommit(); null }
+                Log.i(TAG, if (c != null) "pairing: v4 commit from $client" else "pairing: v4 commit from $client refused")
+                if (c != null) AgentProtocol.success(c) else AgentProtocol.failure()
+            }
+            Pairing.EXT_REVEAL_V4 -> {
+                val v = pairing.revealV4(client, conn.id, Pairing.parseRevealV4(r))
+                Log.i(TAG, if (v != null) "pairing: code shown for $client" else "pairing: v4 reveal from $client refused")
+                if (v != null) AgentProtocol.success(v.keyBlob, v.phoneNonce, v.dialled, v.stable, v.tailnet!!) else AgentProtocol.failure()
             }
             Pairing.EXT_REVEAL, Pairing.EXT_REVEAL_V3 -> {
                 val nh = r.blob()
@@ -735,12 +765,23 @@ class AgentService : Service() {
                 Log.i(TAG, if (v != null) "pairing: QR commit from $client" else "pairing: QR commit from $client refused")
                 if (v != null) AgentProtocol.success(v.keyBlob, v.phoneNonce, v.dialled, v.stable, v.mac) else AgentProtocol.failure()
             }
+            Pairing.EXT_QR_COMMIT_V4 -> {
+                val dialled = Net.endpoint(conn.local, conn.localPort)
+                val stable = Net.endpoint(Net.stable() ?: conn.local, PORT)
+                val v = pairing.qrCommitV4(client, conn.id, Pairing.parseQrCommitV4(r), dialled, stable, ownTailnet(), ::newPairingKey)
+                Log.i(TAG, if (v != null) "pairing: QR v4 commit from $client" else "pairing: QR v4 commit from $client refused")
+                if (v != null) AgentProtocol.success(v.keyBlob, v.phoneNonce, v.dialled, v.stable, v.tailnet!!, v.mac) else AgentProtocol.failure()
+            }
             Pairing.EXT_QR_DONE -> {
                 val nh = r.blob()
                 val mac = r.blob()
                 val label = pairing.view().label ?: "a computer"
+                // Asked before: once it is done, the person may finish it on the other thread.
+                val asks = pairing.qrAsksPerson()
                 val id = pairing.qrDone(client, conn.id, nh, mac)
-                if (id != null) {
+                if (id != null && asks) {
+                    Log.i(TAG, "pairing: $client proved the QR code; asking the person about its tailnet addresses")
+                } else if (id != null) {
                     Hosts.add(this, Host(id, label, System.currentTimeMillis(), false, client, hostKeyText()))
                     Log.i(TAG, "pairing: $client paired by QR code as $id (pending its first approval)")
                 }
@@ -760,6 +801,9 @@ class AgentService : Service() {
             else -> AgentProtocol.failure()
         }
     }
+
+    /** This phone's tailnet addresses, for the computer to dial when it is away from the LAN. */
+    private fun ownTailnet(): ByteArray = Tailnet.encode(Tailnet.own(Net.vpnPrefixes(this)))
 
     /** The finished pairing's host key as [Host] stores it, or null (a v2 computer). */
     private fun hostKeyText(): String? =
