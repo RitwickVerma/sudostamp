@@ -4,6 +4,21 @@ Versions are the app's `versionName`. The host-side tooling is versioned with th
 
 ## Unreleased
 
+### Approve away from home, over Tailscale
+- The phone can now accept a computer over Tailscale (or headscale) when it is not on the same
+  network. It is off unless you turn it on, for one computer at a time: pair the computer again with
+  its Tailscale addresses, and the phone shows *Also accept this computer over Tailscale*. Turning
+  that on needs your fingerprint. On a Linux computer, set it up with `sudo sudostamp setup --tailnet`
+  (below).
+- Only that computer's exact addresses are accepted, never the whole tailnet. Over Tailscale it can
+  ask only in its own name, and it cannot pair. Every request still needs your fingerprint, and the
+  approval screen says *Over Tailscale*.
+- It counts only on the Tailscale account the phone used when pairing: be connected to it while you
+  pair, and pair again if the phone's Tailscale address changes.
+- *Turn off* in the list of computers stops it at once. To turn it on again, pair again.
+- Secret requests (`sudostamp input`) work over Tailscale too, for a computer you accepted that way.
+- Nothing changes for computers you have already paired, or on your own network.
+
 ### Away from home, over your tailnet (Linux computers)
 - **`sudo sudostamp setup --tailnet`** pairs as usual and also remembers the phone's Tailscale address.
   Sudo still asks over the LAN first; only when the phone is not there does it try the tailnet. A

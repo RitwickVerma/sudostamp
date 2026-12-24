@@ -9,7 +9,11 @@ import java.security.SecureRandom
  *
  * Every refusal is decided before anything is shown, and says only what the history records.
  */
-class SecretGate(private val random: (Int) -> ByteArray = ::randomBytes) {
+class SecretGate(
+    /** What this connection may do ([Reach]); null for no limit beyond the rules here. */
+    private val reach: Reach? = null,
+    private val random: (Int) -> ByteArray = ::randomBytes,
+) {
 
     sealed class Hello {
         class Ok(val host: Host, val nonce: ByteArray) : Hello()
@@ -33,7 +37,10 @@ class SecretGate(private val random: (Int) -> ByteArray = ::randomBytes) {
     fun hello(k: ByteArray?, find: (ByteArray) -> Host?, limit: (String) -> Refusal?): Hello {
         if (helloSeen) return Hello.Refused(Refusal.BAD_REQUEST, null)
         helloSeen = true
-        val h = k?.let(find) ?: return Hello.Refused(Refusal.UNKNOWN_KEY, null)
+        val found = k?.let(find)
+        // Over the tailnet: only a computer that pinned this very peer, the same rule as for sudo.
+        reach?.refusal(found)?.let { return Hello.Refused(it, found) }
+        val h = found ?: return Hello.Refused(Refusal.UNKNOWN_KEY, null)
         // Paired before 2.0: the phone cannot tell this computer from anything on the LAN.
         if (h.hostKeyBytes() == null) return Hello.Refused(Refusal.NO_HOST_KEY, h)
         // Pairing proves which key the computer pinned, not who paired it (a code race): a

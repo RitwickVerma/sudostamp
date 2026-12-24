@@ -81,7 +81,7 @@ cd desktop && cargo fmt --check && cargo clippy --all-targets --locked -- -D war
 | Path (`app/src/main/java/com/ritwick/sudostamp/`) | Responsibility |
 |---|---|
 | `AgentProtocol.kt` | ssh-agent framing; only REQUEST_IDENTITIES and SIGN_REQUEST (+ pairing extensions); `refusal()` = sign policy (a paired computer's key, exactly 32 bytes) |
-| `AgentService.kt` | Foreground service: serial TCP listener on 7777, peers on the Wi-Fi/Ethernet subnet only, per-connection budget, key lookup per computer, `Limiter`, parks one `Approval`, wake lock while pending, notifications tied to one request |
+| `AgentService.kt` | Foreground service: serial TCP listener on 7777, peers on the Wi-Fi/Ethernet subnet or a pinned tailnet address only, per-connection budget, key lookup per computer, `Limiter`, parks one `Approval`, wake lock while pending, notifications tied to one request |
 | `Context.kt` | What a computer says its next sudo is for (`context-v1@sudostamp`): `ContextBox` (per client, 5 s, single use, conflict if two texts differ), `parseRun` (the host tool's script-run command line). Advisory: never decides anything. Parsing is `AgentProtocol.parseContext` |
 | `Approval.kt` | One pending request (with its computer); resolves exactly once (approve/deny/timeout); a secret request is approved only with its sealed answer |
 | `Hpke.kt` | RFC 9180 base-mode seal (DHKEM P-256, HKDF-SHA256, AES-128-GCM) from platform primitives; seal only |
@@ -96,7 +96,8 @@ cd desktop && cargo fmt --check && cargo clippy --all-targets --locked -- -D war
 | `StartReceiver.kt` | Restarts the listener on boot and app update |
 | `Ui.kt` | The design system: colours, type, cards, pills, buttons, checklist rows, the width-capped column |
 | `FingerprintView.kt`, `ResultMark.kt` | The animated mark (radar, or countdown ring on approval); the drawn check/cross result |
-| `Net.kt` | Address helpers, `allowedPeer` (subnet of the arrival address), endpoint encoding, stable address |
+| `Tailnet.kt` | Tailnet addresses: the ranges, the one encoding (pairing v4, `Host`), `Reach` (what a connection from a pinned tailnet peer may do) |
+| `Net.kt` | Address helpers, `allowedPeer` (subnet of the arrival address), `admit` (that, or an exact address pinned at pairing arriving over a VPN), endpoint encoding, stable address |
 
 UI text lives in `res/values/strings.xml`. Screenshots: the BiometricPrompt is a secure window, so
 `screencap` shows it black -- that is not a rendering bug.

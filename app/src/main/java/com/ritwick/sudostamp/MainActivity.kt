@@ -372,6 +372,7 @@ class MainActivity : Activity() {
             setOverKeyguard(false)
             if (deviceLocked()) finishAndRemoveTask()
         }
+        cancelTailnetPrompt()
         // Leaving the pairing screen ends the pairing: an armed pairing nobody is watching is an
         // open door (and the screen stays on while it is up, so this is a real departure).
         if (screen == Screen.PAIRING && !isChangingConfigurations) {
@@ -560,6 +561,8 @@ class MainActivity : Activity() {
     private fun sync() {
         AgentService.discardAbandoned(this)
         val p = AgentService.currentRequest()?.takeIf { !it.isResolved }
+        // A request takes the screen, and an ended pairing has nothing left to turn on.
+        if (tailnetPrompt != null && (p != null || AgentService.pairing.tailnetTicket() == null)) cancelTailnetPrompt()
         if (promptFor != null && promptFor !== p) {
             Log.i(TAG, "request resolved elsewhere: taking the prompt down")
             closePrompt()?.cancel()
@@ -911,6 +914,11 @@ class MainActivity : Activity() {
                 addView(checkRow(R.drawable.ic_computer, !broken && h.confirmed && h.id != Hosts.LEGACY_ID, name, detail,
                     getString(R.string.action_remove) to { confirmRemove(h) },
                     actionDescription = getString(R.string.a11y_remove, name)))
+                if (h.tailnet.isNotEmpty()) {
+                    addView(checkRow(R.drawable.ic_shield, true, getString(R.string.host_tailnet), Tailnet.text(h.tailnet),
+                        getString(R.string.host_tailnet_off) to { confirmTailnetOff(h) },
+                        actionDescription = getString(R.string.a11y_host_tailnet_off, name)), matchWrap(top = dp(10)))
+                }
             }
             addView(divider())
             addView(text(getString(R.string.computers_body), Type.BODY, Ui.MUTED))
@@ -1135,9 +1143,21 @@ class MainActivity : Activity() {
                         matchWrap())
                     addView(text(getString(R.string.pair_code_hint), Type.CAPTION, Ui.FAINT, center = true),
                         matchWrap(top = dp(20)))
+                    tailnetSwitch(v)
                     addView(button(getString(R.string.cancel), Kind.GHOST) { cancelPairing() }, wrap(top = dp(16)))
                 }
-                PairingSession.State.CONFIRM -> {
+                PairingSession.State.CONFIRM -> if (v.qr) {
+                    // By QR code there is nothing to compare; it waits only for the choice about the
+                    // tailnet addresses (PairingSession.qrAsksPerson).
+                    addView(text(getString(R.string.pair_overline), Type.OVERLINE, Ui.ACCENT, center = true), matchWrap())
+                    addView(text(getString(R.string.pair_qr_finish_title, v.label ?: ""), Type.TITLE, center = true).apply {
+                        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+                    }, matchWrap(top = dp(16)))
+                    addView(text(getString(R.string.pair_qr_finish_body), Type.BODY, Ui.MUTED, center = true), matchWrap(top = dp(10)))
+                    tailnetSwitch(v)
+                    addView(button(getString(R.string.pair_qr_finish), Kind.PRIMARY) { finishPairing() }, matchWrap(top = dp(28)))
+                    addView(button(getString(R.string.cancel), Kind.GHOST) { cancelPairing() }, wrap(top = dp(8)))
+                } else {
                     // The one question that closes a substituted pairing: only the person's computer
                     // knows whether the code they typed matched (PairingSession, "THE PERSON CONFIRMS").
                     addView(text(getString(R.string.pair_overline), Type.OVERLINE, Ui.ACCENT, center = true), matchWrap())
@@ -1146,10 +1166,8 @@ class MainActivity : Activity() {
                     }, matchWrap(top = dp(16)))
                     addView(text(getString(R.string.pair_confirm_body, v.client ?: ""), Type.BODY, Ui.MUTED, center = true),
                         matchWrap(top = dp(10)))
-                    addView(button(getString(R.string.pair_confirm_yes), Kind.PRIMARY) {
-                        AgentService.confirmPairing(this@MainActivity)
-                        sync()
-                    }, matchWrap(top = dp(28)))
+                    tailnetSwitch(v)
+                    addView(button(getString(R.string.pair_confirm_yes), Kind.PRIMARY) { finishPairing() }, matchWrap(top = dp(28)))
                     addView(button(getString(R.string.pair_confirm_no), Kind.GHOST) {
                         AgentService.pairing.reject()
                         AgentService.discardAbandoned(this@MainActivity)
@@ -1217,6 +1235,85 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun finishPairing() {
+        cancelTailnetPrompt()
+        AgentService.confirmPairing(this)
+        sync()
+    }
+
+    /** The open "accept over Tailscale" fingerprint prompt, or null. */
+    private var tailnetPrompt: CancellationSignal? = null
+
+    private fun cancelTailnetPrompt() {
+        tailnetPrompt?.cancel()
+        tailnetPrompt = null
+    }
+
+    /**
+     * "Also accept this computer over Tailscale", off by default; nothing when the computer offered
+     * no addresses. The switch shows the session's state and never leads it: turning it on only
+     * asks for the fingerprint, and [PairingSession.acceptTailnet] redraws it on. Off needs nothing.
+     */
+    private fun LinearLayout.tailnetSwitch(v: PairingSession.View) {
+        if (v.tailnet.isEmpty()) return
+        addView(card().apply {
+            addView(android.widget.Switch(context).apply {
+                text = getString(R.string.pair_tailnet_switch, Tailnet.text(v.tailnet))
+                setTextColor(Ui.FG)
+                textSize = 15f
+                minHeight = dp(48)
+                switchPadding = dp(12)
+                isChecked = v.tailnetOn
+                setOnCheckedChangeListener { b, on ->
+                    if (on == AgentService.pairing.view().tailnetOn) return@setOnCheckedChangeListener
+                    if (on) {
+                        b.isChecked = false
+                        askTailnet(v.label ?: "")
+                    } else {
+                        AgentService.pairing.declineTailnet()
+                        sync()
+                    }
+                }
+            }, matchWrap())
+            addView(text(getString(R.string.pair_tailnet_hint), Type.CAPTION, Ui.MUTED), matchWrap(top = dp(8)))
+        }, matchWrap(top = dp(20)))
+    }
+
+    /**
+     * A fresh strong biometric before a computer may be accepted from outside this network. No
+     * CryptoObject: there is nothing to sign, so unlike an approval this gate is the app's own word
+     * (docs/DESIGN.md). It counts for the pairing it was asked for and no other (the ticket).
+     */
+    private fun askTailnet(name: String) {
+        if (tailnetPrompt != null || promptFor != null || !resumed) return
+        val ticket = AgentService.pairing.tailnetTicket() ?: return
+        val cancel = CancellationSignal()
+        tailnetPrompt = cancel
+        fun over() { if (tailnetPrompt === cancel) tailnetPrompt = null }
+        try {
+            BiometricPrompt.Builder(this)
+                .setTitle(getString(R.string.pair_tailnet_prompt_title, name))
+                .setSubtitle(Tailnet.text(AgentService.pairing.view().tailnet))
+                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                .setConfirmationRequired(true)
+                .setNegativeButton(getString(R.string.cancel), mainExecutor) { _, _ -> over() }
+                .build()
+                .authenticate(cancel, mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        // Taken down meanwhile (the pairing was finished or left): it counts for nothing.
+                        if (tailnetPrompt !== cancel) return
+                        over()
+                        AgentService.pairing.acceptTailnet(ticket)
+                        sync()
+                    }
+                    override fun onAuthenticationError(code: Int, msg: CharSequence?) = over()
+                })
+        } catch (e: Exception) {
+            Log.w(TAG, "cannot show the tailnet prompt: ${e.message}")   // stays off
+            over()
+        }
+    }
+
     /** "Try again" after a pairing that ended without a computer. A scanned code is single-use
      *  (its secret is gone with the pairing), so then the way back is the computer's new code. */
     private fun LinearLayout.tryAgain() {
@@ -1259,6 +1356,7 @@ class MainActivity : Activity() {
             if (asked != null) addView(asked, matchWrap(top = dp(18)))
             addView(card().apply {
                 addView(field(getString(R.string.approval_from), p.client, mono = true))
+                if (p.tailnet) addView(text(getString(R.string.approval_tailnet), Type.LABEL), matchWrap(top = dp(4)))
                 addView(text(
                     getString(R.string.approval_received,
                         android.text.format.DateFormat.getTimeFormat(context).format(p.arrivedAt)),
@@ -1490,6 +1588,7 @@ class MainActivity : Activity() {
             // Which computer, beyond the name it chose: two boxes may both be called "ubuntu".
             addView(card().apply {
                 addView(field(getString(R.string.approval_from), p.client, mono = true))
+                if (p.tailnet) addView(text(getString(R.string.approval_tailnet), Type.LABEL), matchWrap(top = dp(4)))
                 Hosts.byId(this@MainActivity, p.hostId)?.let { h ->
                     addView(text(getString(R.string.secret_paired_on,
                         android.text.format.DateFormat.getMediumDateFormat(context).format(h.pairedAt)),
@@ -1683,6 +1782,19 @@ class MainActivity : Activity() {
             .setPositiveButton(R.string.reset_confirm) { _, _ ->
                 Hosts.all(this).forEach { AgentService.forget(this, it.id) }
                 stopService(Intent(this, AgentService::class.java))
+                render()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    /** Off needs no fingerprint: it only takes a way in away. There is no way back but pairing. */
+    private fun confirmTailnetOff(h: Host) {
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.host_tailnet_off_title, Ui.hostName(this, h.id, h.label)))
+            .setMessage(R.string.host_tailnet_off_message)
+            .setPositiveButton(R.string.host_tailnet_off) { _, _ ->
+                Hosts.unpin(this, h.id)
                 render()
             }
             .setNegativeButton(R.string.cancel, null)

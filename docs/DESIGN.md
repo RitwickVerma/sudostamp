@@ -1,8 +1,8 @@
 # SudoStamp — design (YAGNI)
 
 **Goal:** approve a `sudo` password prompt on a Linux host by touching the fingerprint
-sensor on an Android phone, over the LAN only, with the fingerprint enforced by
-hardware (not by app code).
+sensor on an Android phone, over the LAN (or, for a computer you chose to accept that way, from
+its one pinned tailnet address), with the fingerprint enforced by hardware (not by app code).
 
 ## The whole point: custom code count
 
@@ -35,7 +35,8 @@ sudo on the host
                      [hook: only reached when the phone path did not authenticate; tells the desktop]
   |
   v   (direct TCP, no bridge: pam_rssh connects to the phone itself)
-Android app (listening on TCP 7777; serves only peers on the Wi-Fi/Ethernet subnet it was reached on)
+Android app (listening on TCP 7777; serves only peers on the Wi-Fi/Ethernet subnet it was reached on,
+             and a computer's tailnet address if you pinned it when pairing)
   |
   v   (minimal ssh-agent protocol: 2 message types, plus the pairing and context extensions)
 Android app
@@ -149,6 +150,14 @@ only a request the app makes.
 | MITM relays one computer's challenge into another's request | the challenge only verifies with the issuing computer's key, and asking for that key names that computer on the prompt |
 | User cancels / times out / no finger | **no signature** -> pam_rssh fails -> PAM falls through to the password prompt |
 | App crashes or phone offline | same — fail-closed, password still works |
+| Internet, a carrier's network, a hotel's Wi-Fi, even one that uses 100.64.0.0/10 | **refused unread** — not the phone's LAN subnet, and not a VPN network with a pinned peer |
+| Another node on the same tailnet | **refused unread** — its address is not pinned; the range is never trusted |
+| A pinned computer asks over the tailnet with another computer's key, or tries to pair | **refused unprompted** — a pin speaks only for the computers that pinned it, and pairing is LAN-only |
+| A man in the middle of the pairing swaps a tailnet address | **caught** — both address sets are inside the pairing transcript: the codes differ, or the QR proof fails |
+| The tailnet's coordination server (Tailscale Inc., or your own headscale), or whoever controls it | **residual:** it can give a pinned address to a node of its own and put prompts on the screen in the name of the computer pinned to it, with no warning about the address. It cannot sign: that still needs your finger, and a signature over its challenge is useless on your computer. Tailscale's Tailnet Lock reduces this to your own signed nodes (the server still assigns the addresses, and can move a pinned one to another of them); it is not available on headscale |
+| Another VPN app on the phone, or Tailscale switched to another account (work, a friend's) | **residual:** Android does not say which app's VPN a network is, nor which tailnet, so a pin counts only on the tailnet address the phone itself had when that computer was paired. That stops the ordinary case: on another account the phone has another address, and a node there with the pinned one is refused unread. Left over: whoever knows both addresses of one pairing and can also give the phone its old one, which a VPN app can always do and whoever runs the other tailnet may be able to. At worst prompts, and that computer's public key; it cannot sign |
+| A device on the phone's Wi-Fi sends packets with a pinned address as the source, to the phone's tailnet address | **residual:** the app sees addresses, not the interface a packet came in on, so whether this is dropped is up to Android. It need not be blind: Android sends its answer out on the network the connection came in on (`tcp_fwmark_accept`), so a malicious Wi-Fi gateway or an ARP spoofer could complete the connection, if it knows both the pinned address and the phone's own from that pairing; at worst it gets a prompt on the screen and that computer's public key |
+| A pinned computer, or the phone, gets a new tailnet address | fails closed: password. Pair it again |
 | Attacker edits the allowed-keys file | mitigated by root-owned `auth_key_file` (pam_rssh's documented fix) |
 
 ## Non-goals (deliberate YAGNI)
@@ -172,9 +181,11 @@ only a request the app makes.
 
 ## Known limits (stated honestly)
 
-- `INTERNET` is declared because any socket needs it, but only LAN peers are served: the
-  listener drops, before reading, every client that is not inside the subnet of a Wi-Fi or
-  Ethernet address the connection arrived on (so no mobile data, no VPN, no tethering).
+- `INTERNET` is declared because any socket needs it, but only LAN peers and addresses you pinned
+  are served: the listener drops, before reading, every client that is not inside the subnet of a
+  Wi-Fi or Ethernet address the connection arrived on (so no mobile data and no tethering), unless
+  it came over a VPN from the exact tailnet address you pinned for a computer when pairing it
+  (*Tailnet addresses*, below). No other VPN peer is served.
 - The phone must be reachable at a stable address for pam_rssh to dial it. Pairing hands the
   computer the phone's unique-local IPv6 address when the network has one (it survives DHCP
   changes); otherwise the IPv4 address, and a DHCP reservation is the simple answer.
@@ -261,6 +272,53 @@ refuse with `--require-attestation`), or a genuine chain that disagrees (refuse)
 kept in `/etc/authorized_keys/<user>.attestation`, beside the key file because pam_rssh reads
 every line of that one, and shown by `install.sh status`. A phone that cannot attest, or an app
 before 1.5, makes the key without a challenge and the computer says `NOT hardware-attested`.
+
+## Tailnet addresses (pairing version 4)
+
+A computer and a phone on one tailnet (Tailscale, headscale) can reach each other when the phone is
+away. Trusting the VPN's range would let every other node, and any other VPN, put prompts on the
+screen. So nothing is trusted but **one computer's own addresses, pinned when it was paired**.
+
+**In the transcript.** The computer sends `Th`, its tailnet addresses, and the phone answers with
+`Tp`, its own (from networks Android calls VPN). They cannot follow after `pair-done` as the
+attestation does: a man in the middle could swap in its own. Each is at most one IPv4 address in
+100.64.0.0/10 and one IPv6 address in fd7a:115c:a1e0::/48. One encoding (`Tailnet.encode`,
+`pair.py tailnet_encode`): IPv4 first, each address's raw 4 or 16 bytes as an SSH string, nothing
+for none; that whole is then one field, an SSH string like every other, of the message and the hash.
+
+| | computer sends | phone answers | bound by |
+|---|---|---|---|
+| code | `pair-commit-v4`(label) | c = H(`sudostamp-pair-commit-v4`, K, Np, D, S, Tp) | the commitment |
+| code | `pair-reveal-v4`(Nh, H, Th) | K, Np, D, S, Tp | code = H(`sudostamp-pair-code-v4`, K, Np, Nh, D, S, H, Th, Tp) |
+| QR | `pair-qr-v4`(Nh, H, Th, macC) | K, Np, D, S, Tp, macP | macC (`sudostamp-qr-commit-v4`) over Nh, Nc, R, H, Th; macP (`sudostamp-qr-phone-v4`) over Nh, Nc, K, Np, D, S, Tp |
+
+`H` is empty for a computer without a host key. The commit has its own version because the phone
+must know, before it commits, that `Tp` belongs in the commitment. A message that is malformed (a
+wrong length, an address outside the ranges, two of a family, IPv6 first, trailing bytes), or of
+another version than its commit, ends the pairing. By QR code a message without a valid proof still
+changes nothing, as before; one with a valid proof and bad contents ends it. `pair.py` never retries
+with an older version: a phone that refuses version 4 is not paired. Versions 2 and 3 are unchanged.
+
+**The person decides, on the phone.** *Also accept this computer over Tailscale* is off by default.
+Turning it on asks for a fresh strong biometric. **This one is enforced by the app, not by the TEE:**
+there is no key to use, so no CryptoObject, and code running inside the app could skip it. It guards
+who may put up a prompt; what a prompt can do is still guarded by the hardware. It counts only for
+the pairing it was asked in, and the addresses are kept only if it is on when the pairing finishes.
+A QR pairing has no pause to ask in, so one that carries addresses waits for *Finish* on the phone
+(and is thrown away without it). `Tp` is sent whatever the person chooses: it was committed to before
+they could. The list of computers can turn it off without a fingerprint; only pairing again turns it on.
+A phone that is on no tailnet while pairing (`Tp` empty) does not ask: no pin of that pairing could count.
+
+**Who is served** (`Net.admit`, pure). The LAN rule is asked first and is unchanged. Otherwise all of
+these must hold: the connection arrived on an address the phone holds on a VPN network; that address
+is a tailnet one; the peer is, byte for byte, an address pinned for some computer; and in **that same
+record** the arrival address is one the phone had when the pins were taken (`Host.tailnetOwn`, the `Tp`
+of the transcript; `Host.pinnedAt`). A record without it has no pins. Such a connection
+(`Reach`) is told only the keys of the computers that pinned it, by the same rule. A request with any other key is
+refused unprompted and recorded (`NOT_PINNED_TAILNET`), and pairing messages are refused before the
+pairing sees them. Secret requests follow the same rule, checked at the hello and again at the
+request; the answer is sealed to that one request, so relays see only ciphertext. The approval screen says *Over Tailscale*. Away mode, the rate limits, the
+60 s window and the signature are the same as on the LAN.
 
 ## Pairing by QR code (1.7, `qr-v1`)
 
