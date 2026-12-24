@@ -5,7 +5,8 @@
 #   2. it uploads nothing off the tag, with a missing file, a bad signature or an existing Release;
 #   3. .gitlab-ci.yml: the sign job runs the one rr-sign command, hands on files only when rr-sign
 #      signed (exit 0 or 3), and it and publish-gitlab run on version tags only;
-#   4. .gitlab-ci.yml: the sign job needs every job of a tag pipeline that gates a release.
+#   4. .gitlab-ci.yml: the sign job needs every job of a tag pipeline that gates a release;
+#   5. run-ci-job.sh plays a job that only becomes manual after its needs, once.
 # What it cannot show: GitLab's API with a job token, or how GitLab schedules these jobs.
 #
 #   tools/test/test_release_publish.sh      (needs python3-yaml and ssh-keygen)
@@ -167,4 +168,30 @@ for rc in 0 3 2; do
   if [ "$rc" = 2 ]; then expect=; else expect=SHA256SUMS; fi
   [ "$(ls "$W/job/dist-signed")" = "$expect" ] || fail "after rr-sign exit $rc, dist-signed holds: $(ls "$W/job/dist-signed")"
 done
+# 5. run-ci-job.sh: glab answers with the next status in $W/statuses each time the job is read.
+cp scripts/run-ci-job.sh "$R/scripts/"
+cat > "$BIN/glab" <<'SH'
+#!/bin/sh
+next() { head -1 "$FAKE/statuses"; sed -i 1d "$FAKE/statuses"; }
+case "$*" in
+  *'/pipelines?ref='*) echo '[{"id":7}]' ;;
+  *'/pipelines/7/jobs'*) echo "[{\"name\":\"sign\",\"id\":5,\"status\":\"$(next)\"}]" ;;
+  *'/jobs/5/play') echo play >> "$FAKE/plays" ;;
+  *'/jobs/5') echo "{\"status\":\"$(next)\"}" ;;
+esac
+SH
+printf '#!/bin/sh\nexit 0\n' > "$BIN/sleep"
+chmod 755 "$BIN/glab" "$BIN/sleep"
+ci_job() {  # ci_job EXIT PLAYS STATUS...
+  want_rc=$1 want_plays=$2; shift 2
+  printf '%s\n' "$@" > "$W/statuses"; : > "$W/plays"
+  got=0; PATH="$BIN:$PATH" FAKE="$W" bash "$R/scripts/run-ci-job.sh" v9.9.9 sign 1 > "$W/log" 2>&1 || got=$?
+  [ "$got" = "$want_rc" ] || fail "run-ci-job exits $got, not $want_rc, for $*: $(cat "$W/log")"
+  [ "$(wc -l < "$W/plays")" = "$want_plays" ] || fail "run-ci-job played $(wc -l < "$W/plays") times, not $want_plays, for $*"
+}
+ci_job 0 1 manual success
+ci_job 0 1 created manual success   # waiting for its needs
+ci_job 0 1 manual manual success    # GitLab still says manual just after the play
+ci_job 1 0 created skipped          # a need failed
+ci_job 0 0 success
 echo "test_release_publish: ok"

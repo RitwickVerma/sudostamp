@@ -25,21 +25,25 @@ try:
 except Exception: print("", "")' "$JOB") || true
 [ -n "${JID:-}" ] || { echo "pipeline $PID of $REF has no job named $JOB (a tag from before it existed?)" >&2; exit 2; }
 
-if [ "$STATUS" = manual ]; then
-  glab api -X POST "projects/:id/jobs/$JID/play" >/dev/null || { echo "could not start job $JID" >&2; exit 2; }
-  echo "started $JOB (job $JID, pipeline $PID)"
-else
-  echo "$JOB (job $JID) is already $STATUS"
-fi
-for _ in $(seq 1 $((MINUTES * 2))); do
-  STATUS=$(glab api "projects/:id/jobs/$JID" 2>/dev/null | python3 -c 'import json,sys
-try: print(json.load(sys.stdin)["status"])
-except Exception: print("unknown")')
+# A manual job with `needs` (`sign`) stays "created" until they have passed, and only then becomes
+# "manual": so it is played whenever it first turns up as manual, not only if it already is.
+case "$STATUS" in manual|created) ;; *) echo "$JOB (job $JID) is already $STATUS" ;; esac
+played=""
+for _ in $(seq 0 $((MINUTES * 2))); do
   case "$STATUS" in
     success) echo "$JOB: success"; exit 0 ;;
     failed|canceled|skipped) echo "$JOB: $STATUS (glab ci view, or job $JID on the pipeline page)" >&2; exit 1 ;;
+    manual)
+      if [ -z "$played" ]; then
+        glab api -X POST "projects/:id/jobs/$JID/play" >/dev/null || { echo "could not start job $JID" >&2; exit 2; }
+        played=1
+        echo "started $JOB (job $JID, pipeline $PID)"
+      fi ;;
   esac
   sleep 30
+  STATUS=$(glab api "projects/:id/jobs/$JID" 2>/dev/null | python3 -c 'import json,sys
+try: print(json.load(sys.stdin)["status"])
+except Exception: print("unknown")')
 done
 echo "$JOB did not finish within $MINUTES minutes (last: $STATUS)" >&2
 exit 2
