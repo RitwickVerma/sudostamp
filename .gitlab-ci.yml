@@ -344,9 +344,20 @@ sign:
   before_script: []
   variables:
     GIT_STRATEGY: none
+  # Every job of a tag pipeline that gates a release (tools/test/test_release_publish.sh fails if one
+  # is missing): not playable until they have all passed, as `release.sh ship` requires. Not
+  # `reproducible` (it needs the Release) and not `publish-gitlab` (it comes after this job).
   needs:
-    - job: build-a
-      artifacts: false
+    - {job: android, artifacts: false}
+    - {job: hygiene, artifacts: false}
+    - {job: host-e2e, artifacts: false}
+    - {job: desktop, artifacts: false}
+    - {job: gitleaks, artifacts: false}
+    - {job: semgrep-sast, artifacts: false}
+    - {job: sast-gate, artifacts: false}
+    - {job: release-check, artifacts: false}
+    - {job: build-a-srcinfo, artifacts: false}
+    - {job: build-a, artifacts: false}
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
       when: never

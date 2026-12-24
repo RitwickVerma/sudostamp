@@ -134,8 +134,13 @@ A `vX.Y.Z` tag pipeline builds everything unsigned (`build-a-srcinfo`, `build-a`
 `rr-sign`, which builds the same files itself, refuses unless they match `build-a`, asks the phone,
 signs, and updates the AUR and Play; `publish-gitlab` then creates the GitLab Release. Approve only
 if the computer is release-runner and the version is the one you asked for. The tag must be
-master's head, and `sign` does not wait for the other jobs: see them green first. These releases
-carry no SBOMs.
+master's head.
+
+`sign` can only be played once every gating job of the tag pipeline has passed: `android`, `hygiene`,
+`host-e2e` (all seven), `desktop`, `gitleaks`, `semgrep-sast`, `sast-gate`, `release-check`,
+`build-a-srcinfo` and `build-a`. A job added to tag pipelines must be added to its `needs`
+(`tools/test/test_release_publish.sh` fails otherwise). `reproducible` is not one of them: it needs
+the published Release.
 
 **`scripts/release.sh ship` (above) still works and stays the fallback until two CI releases have
 succeeded.** Keep its keys until then. Use one path per version: do not play `sign` for a tag that

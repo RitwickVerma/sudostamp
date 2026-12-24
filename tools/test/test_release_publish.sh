@@ -4,7 +4,8 @@
 #   1. publish-gitlab.sh uploads the signed files and creates the Release under release.sh's names;
 #   2. it uploads nothing off the tag, with a missing file, a bad signature or an existing Release;
 #   3. .gitlab-ci.yml: the sign job runs the one rr-sign command, hands on files only when rr-sign
-#      signed (exit 0 or 3), and it and publish-gitlab run on version tags only.
+#      signed (exit 0 or 3), and it and publish-gitlab run on version tags only;
+#   4. .gitlab-ci.yml: the sign job needs every job of a tag pipeline that gates a release.
 # What it cannot show: GitLab's API with a job token, or how GitLab schedules these jobs.
 #
 #   tools/test/test_release_publish.sh      (needs python3-yaml and ssh-keygen)
@@ -88,7 +89,7 @@ assert sign["rules"] == [never, {"if": tag, "when": "manual", "allow_failure": T
 assert pub["rules"] == [never, {"if": tag}], "publish-gitlab rules"
 assert sign["tags"] == ["release-sign"], "sign tags"
 assert sign["resource_group"] == "release" and ci["build-a"]["resource_group"] == "release"
-assert [n["job"] for n in sign["needs"]] == ["build-a"] and [n["job"] for n in pub["needs"]] == ["sign"], "needs"
+assert [n["job"] for n in pub["needs"]] == ["sign"], "needs"
 assert ci["build-a"]["artifacts"]["paths"] == ["dist-a/"], "build-a artifacts"
 assert not {"build-b", "agree"} & set(ci), "old jobs"
 assert "release-build]" not in str([j.get("tags") for j in ci.values() if isinstance(j, dict)])
@@ -96,6 +97,59 @@ assert "release-build]" not in str([j.get("tags") for j in ci.values() if isinst
 assert ci["image"].endswith("7a0b2bc7e1372bb05ee361fb79e8a9e822df47343b8716253b3bbaa75060653e")
 assert ci["build-a-srcinfo"]["image"].endswith("375a401bb3c6376b37f40b6dfa25067db37ec78d0b7af67ae6315f43a0184a9d")
 open(sys.argv[2], "w").write("set -eo pipefail\n" + "\n".join(sign["script"]))
+PY
+# 4. sign waits for every gate. Which jobs a version tag's pipeline runs is worked out from their
+# rules; a condition or a keyword this does not know fails, so that someone decides what it means.
+python3 -I - "$SRC/.gitlab-ci.yml" <<'PY' || fail "the sign job does not wait for every gating job of a tag pipeline"
+import sys, yaml
+ci = yaml.safe_load(open(sys.argv[1]))
+# A push of a version tag: is each `if` true?
+on_tag = {
+    '$CI_PIPELINE_SOURCE == "schedule"': False,
+    ci[".release_tag"]["if"]: True,
+    r'$CI_COMMIT_BRANCH =~ /^release\/[0-9]+\.[0-9]+\.[0-9]+$/': False,
+    '$CI_COMMIT_BRANCH == "master" && $CI_PIPELINE_SOURCE == "push"': False,
+    '$CI_COMMIT_BRANCH == "master"': False,
+    '$CI_PIPELINE_SOURCE == "schedule" && $CHECK_REPRODUCIBLE == "1"': False,
+}
+# The one template; of its jobs only semgrep-sast runs here, and the file overrides it.
+assert ci["include"] == [{"template": "Jobs/SAST.gitlab-ci.yml"}], "a new include: are its jobs gates?"
+
+def inherited(name, key):
+    job = ci[name]
+    if key in job:
+        return job[key]
+    parents = job.get("extends", [])
+    for p in reversed([parents] if isinstance(parents, str) else parents):
+        value = inherited(p, key)
+        if value is not None:
+            return value
+    return None
+
+def runs_on_tag(name):
+    assert inherited(name, "only") is None and inherited(name, "except") is None, name + ": only/except"
+    rules = inherited(name, "rules")
+    if rules is None:
+        return True
+    for r in rules:
+        if "if" in r:
+            assert r["if"] in on_tag, "%s: unknown rule %r" % (name, r["if"])
+            if not on_tag[r["if"]]:
+                continue
+        return r.get("when") != "never"
+    return False
+
+keywords = {"stages", "workflow", "include", "variables", "image", "default", "cache"}
+tag_jobs = {n for n in ci if n not in keywords and not n.startswith(".") and runs_on_tag(n)}
+# Not gates of `sign`: itself; publish-gitlab, which follows it; reproducible, which compares the
+# published Release (manual and allowed to fail, or it could not be left out).
+not_gates = {"sign", "publish-gitlab", "reproducible"}
+assert {"when": "manual", "allow_failure": True}.items() <= ci["reproducible"]["rules"][1].items(), "reproducible"
+needs = ci["sign"]["needs"]
+assert all(set(n) == {"job", "artifacts"} and n["artifacts"] is False for n in needs), "sign needs: optional or with artifacts"
+have = {n["job"] for n in needs}
+gates = tag_jobs - not_gates
+assert have == gates, "sign lacks %s, has extra %s" % (sorted(gates - have), sorted(have - gates))
 PY
 sed -i "s#/var/lib/rr-out/#$W/rr-out/#" "$W/sign.sh"
 cat > "$BIN/sudo" <<'SH'
