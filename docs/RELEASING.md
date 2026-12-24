@@ -92,6 +92,8 @@ again.
 **SBOMs.** `scripts/sbom.py` (Python standard library) writes two CycloneDX 1.5 JSON documents
 during `package`: `sudostamp-vX.Y.Z.apk.cdx.json` and `sudostamp-setup.cdx.json`. They are in
 `SHA256SUMS`, so the installer signature over it covers them, and `publish` uploads and links them.
+On the tag pipeline, `rr-sign` returns the same two files in its signed set and `publish-gitlab`
+uploads and links them under the same names (below).
 
 - The APK one has the APK (version, SHA-256) as its subject and **no runtime dependencies**: the
   subject's `dependsOn` is empty and marked complete, and every component listed is `scope: excluded`:
@@ -141,6 +143,12 @@ master's head.
 `build-a-srcinfo` and `build-a`. A job added to tag pipelines must be added to its `needs`
 (`tools/test/test_release_publish.sh` fails otherwise). `reproducible` is not one of them: it needs
 the published Release.
+
+The signed set `rr-sign` returns includes `sudostamp-vX.Y.Z.apk.cdx.json` and
+`sudostamp-setup.cdx.json`, both listed in `SHA256SUMS`. `publish-gitlab` uploads and links them
+under the names and links `release.sh publish` uses, and publishes nothing if either is missing, not
+in `SHA256SUMS`, malformed (`scripts/sbom.py check`) or not about the APK or installer beside it
+(`scripts/sbom.py names`). So CT120 needs an `rr-sign` that produces them before the next CI release.
 
 **`scripts/release.sh ship` (above) still works and stays the fallback until two CI releases have
 succeeded.** Keep its keys until then. Use one path per version: do not play `sign` for a tag that

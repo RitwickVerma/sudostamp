@@ -2,7 +2,8 @@
 # The signing and publishing end of the tag pipeline, with stand-ins for GitLab (curl) and for
 # rr-sign (sudo), and a throwaway installer key:
 #   1. publish-gitlab.sh uploads the signed files and creates the Release under release.sh's names;
-#   2. it uploads nothing off the tag, with a missing file, a bad signature or an existing Release;
+#   2. it uploads nothing off the tag, with a missing file, a bad signature or an existing Release,
+#      or with an SBOM that is missing, unlisted, malformed or about another file;
 #   3. .gitlab-ci.yml: the sign job runs the one rr-sign command, hands on files only when rr-sign
 #      signed (exit 0 or 3), and it and publish-gitlab run on version tags only;
 #   4. .gitlab-ci.yml: the sign job needs every job of a tag pipeline that gates a release;
@@ -17,14 +18,33 @@ W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 fail() { echo "test_release_publish: FAIL: $*" >&2; exit 1; }
 R="$W/repo"; BIN="$W/bin"; D="$W/signed"
 mkdir -p "$R/scripts" "$R/keys" "$BIN" "$D"
-cp scripts/publish-gitlab.sh "$R/scripts/"
+cp scripts/publish-gitlab.sh scripts/sbom.py "$R/scripts/"
 grep '^RELEASE_CERT=' scripts/release.sh > "$R/scripts/release.sh"
 ssh-keygen -q -t ed25519 -N '' -C test -f "$W/key"
 printf 'sudostamp-release namespaces="sudostamp-release" %s\n' "$(cut -d' ' -f1,2 "$W/key.pub")" > "$R/keys/allowed_signers"
 
 echo apk > "$D/sudostamp-v9.9.9.apk"; echo setup > "$D/sudostamp-setup.sh"; echo map > "$D/mapping-v9.9.9.txt"
-(cd "$D" && sha256sum sudostamp-v9.9.9.apk sudostamp-setup.sh > SHA256SUMS)
-for f in sudostamp-setup.sh SHA256SUMS; do ssh-keygen -Y sign -q -f "$W/key" -n sudostamp-release "$D/$f"; done
+A=sudostamp-v9.9.9.apk.cdx.json; H=sudostamp-setup.cdx.json
+sbom() {  # sbom OUT NAME SUBJECT-FILE: the smallest document sbom.py accepts, about SUBJECT-FILE
+  python3 -I - "$D/$1" "$2" "$(sha256sum < "$D/$3" | cut -d' ' -f1)" <<'PY'
+import json, sys
+out, name, sha = sys.argv[1:]
+json.dump({"bomFormat": "CycloneDX", "specVersion": "1.5", "serialNumber": "urn:uuid:00000000-0000-0000-0000-000000000000",
+           "version": 1, "metadata": {"timestamp": "2026-01-01T00:00:00Z", "component": {
+               "type": "application", "bom-ref": "s", "name": name, "version": "9.9.9",
+               "hashes": [{"alg": "SHA-256", "content": sha}]}},
+           "components": [{"type": "library", "bom-ref": "c", "name": "c", "version": "1", "scope": "excluded"}],
+           "dependencies": [{"ref": "s", "dependsOn": []}]}, open(out, "w"))
+PY
+}
+sbom "$A" SudoStamp sudostamp-v9.9.9.apk; sbom "$H" sudostamp-setup.sh sudostamp-setup.sh
+resum() {  # resum [LEFT-OUT]: SHA256SUMS over the files as they are now
+  local f list=()
+  for f in sudostamp-v9.9.9.apk sudostamp-setup.sh "$A" "$H"; do [ "$f" = "${1:-}" ] || list+=("$f"); done
+  (cd "$D" && sha256sum "${list[@]}" > SHA256SUMS)
+}
+sign_file() { rm -f "$D/$1.sig"; ssh-keygen -Y sign -q -f "$W/key" -n sudostamp-release "$D/$1"; }
+resum; sign_file sudostamp-setup.sh; sign_file SHA256SUMS
 cp -r "$D" "$W/good"
 
 # GitLab: answers the release list, records every write.
@@ -57,14 +77,19 @@ refused() {  # refused WHAT MESSAGE [TAG]
 reset
 publish || fail "publish-gitlab failed: $(cat "$W/log")"
 P=https://gl/api/v4/projects/1
-want="$(for f in sudostamp-v9.9.9.apk sudostamp-setup.sh sudostamp-setup.sh.sig SHA256SUMS SHA256SUMS.sig mapping-v9.9.9.txt; do echo "$P/packages/generic/sudostamp/9.9.9/$f"; done; echo "$P/releases")"
+want="$(for f in sudostamp-v9.9.9.apk sudostamp-setup.sh sudostamp-setup.sh.sig SHA256SUMS SHA256SUMS.sig mapping-v9.9.9.txt "$A" "$H"; do echo "$P/packages/generic/sudostamp/9.9.9/$f"; done; echo "$P/releases")"
 [ "$(cat "$W/writes")" = "$want" ] || fail "wrote: $(cat "$W/writes")"
 python3 -I - "$W/release.json" <<'PY' || fail "the Release is not what release.sh's readers expect"
 import json, sys
 r = json.load(open(sys.argv[1]))
 assert r["tag_name"] == "v9.9.9"
 assert [l.get("direct_asset_path") for l in r["assets"]["links"]] == [
-    "/sudostamp.apk", "/sudostamp-setup.sh", "/sudostamp-setup.sh.sig", "/SHA256SUMS", "/SHA256SUMS.sig", None]
+    "/sudostamp.apk", "/sudostamp-setup.sh", "/sudostamp-setup.sh.sig", "/SHA256SUMS", "/SHA256SUMS.sig", None,
+    "/sudostamp.apk.cdx.json", "/sudostamp-setup.cdx.json"]
+# The SBOM links: release.sh's names, each pointing at the uploaded file of that name.
+pkg = "https://gl/api/v4/projects/1/packages/generic/sudostamp/9.9.9/"
+assert [(l["name"], l["url"], l["link_type"]) for l in r["assets"]["links"][6:]] == [
+    (n, pkg + n, "other") for n in ("sudostamp-v9.9.9.apk.cdx.json", "sudostamp-setup.cdx.json")]
 PY
 
 # 2. refusals
@@ -73,10 +98,22 @@ refused "from another tag's pipeline" "not the v9.9.9 tag pipeline" v9.9.8
 rm "$D/SHA256SUMS.sig"; refused "without a signature file" "SHA256SUMS.sig is missing"
 reset; echo tampered > "$D/sudostamp-v9.9.9.apk"; refused "a replaced APK" "does not match the files"
 reset; echo tampered > "$D/sudostamp-setup.sh"
-(cd "$D" && sha256sum sudostamp-v9.9.9.apk sudostamp-setup.sh > SHA256SUMS)
+resum
 refused "a replaced installer" "does not verify"
 reset; echo '[{"tag_name":"v9.9.9"}]' > "$W/releases"; refused "over an existing Release" "already exists"
 reset; echo 'not json' > "$W/releases"; refused "with an unreadable release list" "already exists"
+# The SBOMs. Where the files or SHA256SUMS change on purpose, they are listed and signed again, so
+# that the refusal is the one named and not the checksum's or the signature's.
+for s in "$A" "$H"; do
+  reset; rm "$D/$s"; refused "without $s" "$s is missing"
+  reset; resum "$s"; sign_file SHA256SUMS; refused "with $s unlisted" "SHA256SUMS does not list $s"
+  reset; echo '{"bomFormat": "CycloneDX"}' > "$D/$s"; resum; sign_file SHA256SUMS
+  refused "a malformed $s" "$s is not a well-formed SBOM"
+done
+reset; sbom "$A" SudoStamp sudostamp-setup.sh; resum; sign_file SHA256SUMS
+refused "an APK SBOM about another file" "$A does not name sudostamp-v9.9.9.apk"
+reset; sbom "$H" sudostamp-setup.sh sudostamp-v9.9.9.apk; resum; sign_file SHA256SUMS
+refused "an installer SBOM about another file" "$H does not name sudostamp-setup.sh"
 
 # 3. the CI file
 python3 -I - "$SRC/.gitlab-ci.yml" "$W/sign.sh" <<'PY' || fail ".gitlab-ci.yml does not define the release jobs as expected"
