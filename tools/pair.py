@@ -4,6 +4,7 @@
     pair.py discover                       print "address:port<TAB>name" for each phone found
     pair.py pair --phone ADDR [--label L] [--addr-out FILE] [--attest-out FILE]
                  [--require-attestation] [--check-revocation] [--json-fd N] [--fail-out FILE]
+                 [--tailnet-self ADDR[,ADDR] [--tailnet-out FILE]]
                                            pair; print the verified key line on stdout, and
                                            write the address to keep for the phone to FILE
 
@@ -31,6 +32,13 @@ secret the computer showed in a QR code and the phone scanned: `pair --qr-secret
 it to the phone and checks the phone's proof, both bound to the address dialled, and needs no
 typing. `discover --qr-stdin` reads that secret from stdin and marks the phone that scanned it
 (pair-qr-hello). The secret is never on a command line: those are world-readable.
+
+With --tailnet-self (this computer's own tailnet addresses, at most one IPv4 in 100.64.0.0/10 and
+one IPv6 in fd7a:115c:a1e0::/48; the caller finds them, this file never runs `tailscale`) pairing
+is version 4: the addresses of both ends go inside the transcript, the phone asks the person
+whether to accept this computer over Tailscale, and --tailnet-out FILE receives the phone's own
+endpoints, one per line, IPv4 first (empty if it has none). A phone that cannot do version 4 is
+refused, never paired with less.
 
 Prompts go to stderr and the typed code is read from stdin, so `install.sh` can capture the
 key line from stdout. With --json-fd N (install.sh setup --json) the question is also written to
@@ -66,6 +74,18 @@ EXT_REVEAL_V3 = b"pair-reveal-v3@sudostamp"
 CODE_TAG_V3 = b"sudostamp-pair-code-v3\x00"
 EXT_QR_COMMIT_V2 = b"pair-qr-v2@sudostamp"
 QR_C_TAG_V2 = b"sudostamp-qr-commit-v2\x00"
+# Pairing v4: tailnet addresses. With --tailnet-self this computer sends its own (Th) and the phone
+# answers with its own (Tp), both inside the transcript: the phone commits to Tp, and the code (or
+# the QR secret's MACs) covers both. Pairing.kt has the why and the exact messages.
+EXT_COMMIT_V4 = b"pair-commit-v4@sudostamp"
+EXT_REVEAL_V4 = b"pair-reveal-v4@sudostamp"
+EXT_QR_COMMIT_V4 = b"pair-qr-v4@sudostamp"
+COMMIT_TAG_V4 = b"sudostamp-pair-commit-v4\x00"
+CODE_TAG_V4 = b"sudostamp-pair-code-v4\x00"
+QR_C_TAG_V4 = b"sudostamp-qr-commit-v4\x00"
+QR_P_TAG_V4 = b"sudostamp-qr-phone-v4\x00"
+TAILNETS = {4: ipaddress.ip_network("100.64.0.0/10"), 6: ipaddress.ip_network("fd7a:115c:a1e0::/48")}
+PHONE_PORT = 7777                 # the app's port (AgentService.PORT)
 ATTEST_TAG = b"sudostamp-attest-challenge-v1\x00"
 EXT_QR_HELLO = b"pair-qr-hello-v1@sudostamp"
 EXT_QR_COMMIT = b"pair-qr-v1@sudostamp"
@@ -119,8 +139,48 @@ def code(key, np_, nh, dialled, stable, host=None):
         h = hashlib.sha256(CODE_TAG + s(key) + s(np_) + s(nh) + s(dialled) + s(stable))
     else:
         h = hashlib.sha256(CODE_TAG_V3 + s(key) + s(np_) + s(nh) + s(dialled) + s(stable) + s(host))
-    v = int.from_bytes(h.digest()[:8], "big")
-    return "%06d" % (v % 1000000)
+    return digits(h.digest())
+
+
+def digits(h):
+    return "%06d" % (int.from_bytes(h[:8], "big") % 1000000)
+
+
+def tailnet_encode(addrs):
+    """The one encoding of a device's tailnet addresses (Tailnet.encode in the app): at most one
+    IPv4 then at most one IPv6 address, each its raw bytes as an SSH string; none is b"".
+    ValueError for anything else."""
+    addrs = sorted(addrs, key=lambda a: a.version)
+    if len({a.version for a in addrs}) != len(addrs) or any(a not in TAILNETS[a.version] for a in addrs):
+        raise ValueError("not tailnet addresses")
+    return b"".join(s(a.packed) for a in addrs)
+
+
+def tailnet_decode(b):
+    """The addresses in b; ValueError for anything tailnet_encode would not have written."""
+    addrs, o = [], 0
+    while o < len(b):
+        raw, o = take(b, o)
+        addrs.append(ipaddress.ip_address(raw))     # ValueError unless 4 or 16 bytes
+    if tailnet_encode(addrs) != b:                  # wrong order, too
+        raise ValueError("not canonical")
+    return addrs
+
+
+def tailnet_self(text):
+    """--tailnet-self: this computer's own tailnet addresses, comma-separated, one or two."""
+    addrs = [ipaddress.ip_address(t) for t in text.split(",")]
+    if "%" in text:
+        raise ValueError("an address with a zone")
+    return tailnet_encode(addrs)
+
+
+def commitment_v4(key, np_, dialled, stable, tp):
+    return hashlib.sha256(framed(COMMIT_TAG_V4, key, np_, dialled, stable, tp)).digest()
+
+
+def code_v4(key, np_, nh, dialled, stable, host, th, tp):
+    return digits(hashlib.sha256(framed(CODE_TAG_V4, key, np_, nh, dialled, stable, host, th, tp)).digest())
 
 
 def attest_challenge(np_, dialled, stable):
@@ -146,6 +206,14 @@ def qr_commit_mac(secret, nh, nc, reached, host=None):
     return hmac.new(secret, framed(QR_C_TAG_V2, nh, nc, reached, host), hashlib.sha256).digest()
 
 
+def qr_commit_mac_v4(secret, nh, nc, reached, host, th):
+    return hmac.new(secret, framed(QR_C_TAG_V4, nh, nc, reached, host, th), hashlib.sha256).digest()
+
+
+def qr_phone_mac_v4(secret, nh, nc, key, np_, dialled, stable, tp):
+    return hmac.new(secret, framed(QR_P_TAG_V4, nh, nc, key, np_, dialled, stable, tp), hashlib.sha256).digest()
+
+
 def host_key_pub(text):
     """--host-key-pub: 130 hex digits, an uncompressed P-256 point (0x04 || X || Y). Shape only:
     the phone checks it is on the curve and refuses the reveal or commit otherwise."""
@@ -163,6 +231,13 @@ def older_phone():
     say("  The phone refused the 2.0 pairing: paired for sudo only. If its app is older than 2.0,")
     say("  update it; if not, something on this network interfered. Pair again to use")
     say("  `sudostamp input`.")
+
+
+NO_TP = ("  The phone has no Tailscale address right now, so it is paired for this network only. To approve "
+         "away from home too, connect Tailscale on the phone and pair again.")
+NO_V4 = ("the phone refused to pair with tailnet addresses. If its app is up to date, check its screen "
+         "(for a 6-digit code: tap 'Pair a computer' first), then start again. An older app cannot do "
+         "this: update it, or pair without --tailnet-self. NOTHING was pinned.")
 
 
 def qr_phone_mac(secret, nh, nc, key, np_, dialled, stable):
@@ -371,7 +446,10 @@ def fingerprint(blob):
 
 def pair_code(a):
     """Numeric comparison (v2): the person types the code the phone shows. Returns the key, the
-    phone's nonce, both endpoints and the attestation chain (or why there is none)."""
+    phone's nonce, both endpoints, the attestation chain (or why there is none) and, for v4
+    (a.tailnet), the phone's tailnet addresses."""
+    v4 = a.tailnet is not None
+    tp, theirs = b"", []
     global WHY
     label = (a.label or socket.gethostname()).encode("ascii", "replace")[:64]
     try:
@@ -381,14 +459,21 @@ def pair_code(a):
     try:
         # Where WE reached the phone, as the network shows it: what the phone must report.
         reached = endpoint(ag.sock.getpeername())
-        c = ag.ext(EXT_COMMIT, s(label))
+        c = ag.ext(EXT_COMMIT_V4 if v4 else EXT_COMMIT, s(label))
+        if c is None and v4:
+            sys.exit(NO_V4)
         if c is None:
             sys.exit("the phone refused to pair. On the phone: tap 'Pair a computer', then run this again.\n"
                      "(A phone app older than 1.4 cannot pair with this installer: update the app.)")
         c, _ = take(c, 0)
         nh = os.urandom(NONCE)
-        r = ag.ext(EXT_REVEAL_V3, s(nh) + s(a.host)) if a.host else None
-        if a.host and r is None:
+        if v4:
+            r = ag.ext(EXT_REVEAL_V4, s(nh) + s(a.host or b"") + s(a.tailnet))
+        else:
+            r = ag.ext(EXT_REVEAL_V3, s(nh) + s(a.host)) if a.host else None
+        if v4:
+            pass                # nothing older to try: see NO_V4
+        elif a.host and r is None:
             # An app before 2.0 answers FAILURE to a name it does not know and stays where it was;
             # anything else that refused leaves nothing for the v2 reveal either.
             a.host = None
@@ -403,6 +488,11 @@ def pair_code(a):
         np_, o = take(r, o)
         dialled, o = take(r, o)
         stable, o = take(r, o)
+        if v4:
+            tp, o = take(r, o)
+            theirs = tailnet_decode(tp)
+            if o != len(r):
+                raise ValueError("trailing bytes")
     except (OSError, ValueError, ConnectionError) as e:
         sys.exit("pairing failed: %s" % e)
     finally:
@@ -410,7 +500,8 @@ def pair_code(a):
 
     # The phone must have committed to exactly these values BEFORE it saw ours.
     if len(np_) != NONCE or len(dialled) != ENDPOINT or len(stable) != ENDPOINT or \
-            not hmac.compare_digest(commitment(key, np_, dialled, stable), c):
+            not hmac.compare_digest(commitment_v4(key, np_, dialled, stable, tp) if v4 else
+                                    commitment(key, np_, dialled, stable), c):
         sys.exit("the phone's answer does not match its commitment -- NOT pinned. "
                  "Something between this computer and the phone is interfering.")
     if not valid_key(key):
@@ -423,7 +514,8 @@ def pair_code(a):
                  "Something on this network answered in the phone's place. Pair again, typing the address "
                  "the phone shows." % (endpoint_text(dialled), endpoint_text(reached)))
 
-    expected = code(key, np_, nh, dialled, stable, a.host)
+    expected = code_v4(key, np_, nh, dialled, stable, a.host or b"", a.tailnet, tp) if v4 else \
+        code(key, np_, nh, dialled, stable, a.host)
     say("")
     say("  Your phone now shows a 6-digit code.")
     say("  Type it here. (Check the phone says '%s'.)" % label.decode("ascii", "replace"))
@@ -461,9 +553,12 @@ def pair_code(a):
     # whether this computer said the codes matched, and lists the key only after their yes.
     say("")
     say("  Codes match. On the phone, tap 'Yes, it said paired' to finish.")
+    if v4:
+        say("  (To approve away from home too, first turn on 'Also accept this computer over Tailscale'.)"
+            if theirs else NO_TP)
     if not wait_listed(a.phone, key, CONFIRM_S, attested=not isinstance(chain, str)):
         sys.exit("the phone did not list this computer's key: it was not confirmed there -- NOT pinned.")
-    return key, np_, dialled, stable, chain
+    return key, np_, dialled, stable, chain, theirs
 
 
 CONFIRM_S = 120      # the phone's own window for the yes (Pairing.CODE_TTL_MS)
@@ -495,6 +590,8 @@ def wait_listed(phone, key, seconds, attested=False):
 def pair_qr(a, secret):
     """qr-v1: both sides prove the secret from the QR code, over where the computer dialled.
     Same returns as pair_code."""
+    v4 = a.tailnet is not None
+    tp, theirs = b"", []
     try:
         ag = Agent(a.phone)
     except OSError as e:
@@ -507,7 +604,13 @@ def pair_qr(a, secret):
             sys.exit("the phone at %s did not prove it scanned this computer's code. Scan the code again "
                      "(each one works once, for two minutes)." % a.phone)
         nh = os.urandom(NONCE)
-        if a.host:
+        if v4:
+            host = a.host or b""
+            r = ag.ext(EXT_QR_COMMIT_V4, s(nh) + s(host) + s(a.tailnet) +
+                       s(qr_commit_mac_v4(secret, nh, nc, reached, host, a.tailnet)))
+            if r is None:
+                sys.exit(NO_V4)
+        elif a.host:
             r = ag.ext(EXT_QR_COMMIT_V2, s(nh) + s(a.host) + s(qr_commit_mac(secret, nh, nc, reached, a.host)))
             if r is None:
                 # A 2.0 phone spent this connection's nonce on that refusal, so a v1 commit after
@@ -526,9 +629,15 @@ def pair_qr(a, secret):
         np_, o = take(r, o)
         dialled, o = take(r, o)
         stable, o = take(r, o)
+        if v4:
+            tp, o = take(r, o)
+            theirs = tailnet_decode(tp)
         mac, o = take(r, o)
+        if v4 and o != len(r):
+            raise ValueError("trailing bytes")
         if len(np_) != NONCE or len(dialled) != ENDPOINT or len(stable) != ENDPOINT or \
-                not hmac.compare_digest(qr_phone_mac(secret, nh, nc, key, np_, dialled, stable), mac):
+                not hmac.compare_digest(qr_phone_mac_v4(secret, nh, nc, key, np_, dialled, stable, tp) if v4 else
+                                        qr_phone_mac(secret, nh, nc, key, np_, dialled, stable), mac):
             sys.exit("the phone's answer does not prove the code -- NOT pinned. "
                      "Something between this computer and the phone is interfering.")
         if not valid_key(key):
@@ -543,7 +652,15 @@ def pair_qr(a, secret):
         sys.exit("pairing failed: %s" % e)
     finally:
         ag.close()
-    return key, np_, dialled, stable, chain
+    if a.tailnet:
+        # The phone now asks about the addresses this computer offered, and lists the key once the
+        # person has answered (PairingSession.qrAsksPerson). With none of its own it does not ask.
+        say("")
+        say("  Found your phone. On it, choose whether to accept this computer over Tailscale, then tap Finish."
+            if theirs else NO_TP)
+        if not wait_listed(a.phone, key, CONFIRM_S, attested=not isinstance(chain, str)):
+            sys.exit("the phone did not list this computer's key: the pairing was not finished there -- NOT pinned.")
+    return key, np_, dialled, stable, chain, theirs
 
 
 def cmd_pair(a):
@@ -561,9 +678,9 @@ def cmd_pair(a):
             sys.exit("cannot read the pairing code's secret: %s" % e)
         if secret is None:
             sys.exit("the pairing code's secret is malformed")
-        key, np_, dialled, stable, chain = pair_qr(a, secret)
+        key, np_, dialled, stable, chain, theirs = pair_qr(a, secret)
     else:
-        key, np_, dialled, stable, chain = pair_code(a)
+        key, np_, dialled, stable, chain, theirs = pair_code(a)
 
     # Where does the key live? Decided before anything is pinned. A phone that cannot prove it
     # (emulator, old phone, no openssl) is allowed through with a warning unless the person said
@@ -597,6 +714,9 @@ def cmd_pair(a):
     if a.addr_out:
         with open(a.addr_out, "w") as f:
             f.write(keep + "\n")
+    if a.tailnet_out:
+        with open(a.tailnet_out, "w") as f:
+            f.write("".join(endpoint_text(endpoint((str(t), PHONE_PORT))) + "\n" for t in theirs))
     say("  Paired." if a.qr_secret_file else "  Codes match: paired.")
     print("ecdsa-sha2-nistp256 %s sudostamp" % base64.b64encode(key).decode())
 
@@ -877,12 +997,23 @@ def main():
     p.add_argument("--fail-out")
     p.add_argument("--qr-secret-file")
     p.add_argument("--host-key-pub", help="this computer's host key (tools/secret.py keygen): pairing v3")
+    p.add_argument("--tailnet-self", metavar="ADDR[,ADDR]", help="this computer's own tailnet addresses: pairing v4")
+    p.add_argument("--tailnet-out", metavar="FILE", help="receives the phone's tailnet endpoints, one per line")
     d = sub.add_parser("discover")
     d.add_argument("--timeout", type=float, default=3.0)
     d.add_argument("--verbose", action="store_true")
     d.add_argument("--qr-stdin", action="store_true")
     a = ap.parse_args()
     if a.cmd == "pair":
+        a.tailnet = None
+        if a.tailnet_self is not None:
+            try:
+                a.tailnet = tailnet_self(a.tailnet_self)
+            except ValueError:
+                p.error("--tailnet-self takes this computer's own tailnet addresses: at most one IPv4 in "
+                        "100.64.0.0/10 and one IPv6 in fd7a:115c:a1e0::/48, separated by a comma")
+        elif a.tailnet_out:
+            p.error("--tailnet-out needs --tailnet-self")
         try:
             cmd_pair(a)
         except SystemExit as e:

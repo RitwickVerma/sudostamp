@@ -116,6 +116,43 @@ class SecretGateTest {
     }
 
     @Test
+    fun `over the tailnet only a computer that pinned this peer may ask, the LAN is not affected`() {
+        fun ip(s: String) = java.net.InetAddress.getByName(s)
+        fun over(peer: String) = SecretGate(Reach(Net.Way.TAILNET, ip(peer), ip("100.64.0.20"))) { np.copyOf(it) }
+        val pinned = host.copy(tailnet = listOf(ip("100.64.0.10")), tailnetOwn = listOf(ip("100.64.0.20")))
+
+        val g = over("100.64.0.10")
+        assertTrue(g.hello(k, { pinned }, noLimit) is SecretGate.Hello.Ok)
+        assertTrue(g.request(request(), blob) is SecretGate.Ask.Ok)
+
+        val neighbour = over("100.64.0.11")
+        val no = neighbour.hello(k, { pinned }, noLimit) as SecretGate.Hello.Refused
+        assertEquals(Refusal.NOT_PINNED_TAILNET, no.why)
+        assertEquals("the history names whose key it was", pinned, no.host)
+        assertTrue("and nothing to spend", neighbour.request(request(), blob) is SecretGate.Ask.Refused)
+        assertEquals("not pinned at all", Refusal.NOT_PINNED_TAILNET, (over("100.64.0.10").hello(k, find, noLimit) as SecretGate.Hello.Refused).why)
+        assertEquals("no computer's key", Refusal.NOT_PINNED_TAILNET, (over("100.64.0.10").hello(null, find, noLimit) as SecretGate.Hello.Refused).why)
+        // Pinned is not enough: every other rule still holds.
+        assertEquals(Refusal.PENDING, (over("100.64.0.10").hello(k, { pinned.copy(confirmed = false) }, noLimit) as SecretGate.Hello.Refused).why)
+        assertEquals(Refusal.NO_HOST_KEY, (over("100.64.0.10").hello(k, { pinned.copy(hostKey = null) }, noLimit) as SecretGate.Hello.Refused).why)
+
+        assertTrue(SecretGate(Reach(Net.Way.LAN, ip("192.168.1.7"), ip("192.168.1.20"))) { np.copyOf(it) }.hello(k, find, noLimit) is SecretGate.Hello.Ok)
+    }
+
+    @Test
+    fun `no secret is asked for on a tailnet the computer was not paired on`() {
+        // The phone's Tailscale app is on another account: there it is .30, and the pinned address
+        // is someone else's.
+        fun ip(s: String) = java.net.InetAddress.getByName(s)
+        val pinned = host.copy(tailnet = listOf(ip("100.64.0.10")), tailnetOwn = listOf(ip("100.64.0.20")))
+        fun at(local: String) = SecretGate(Reach(Net.Way.TAILNET, ip("100.64.0.10"), ip(local))) { np.copyOf(it) }
+        assertTrue(at("100.64.0.20").hello(k, { pinned }, noLimit) is SecretGate.Hello.Ok)
+        val g = at("100.64.0.30")
+        assertEquals(Refusal.NOT_PINNED_TAILNET, (g.hello(k, { pinned }, noLimit) as SecretGate.Hello.Refused).why)
+        assertTrue(g.request(request(), blob) is SecretGate.Ask.Refused)
+    }
+
+    @Test
     fun `a refused hello leaves nothing to spend`() {
         val g = gate()
         g.hello(k, find) { Refusal.COOLDOWN }

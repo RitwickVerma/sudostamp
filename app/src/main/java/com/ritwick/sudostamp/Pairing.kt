@@ -76,6 +76,26 @@ import javax.crypto.spec.SecretKeySpec
  * the new computer still starts PENDING. What it cannot help: anyone who sees the computer's
  * screen holds S_ as much as its owner does. That is why the code stays, and why the computer
  * makes a new S_ for every attempt and every two minutes.
+ *
+ * VERSION 4: TAILNET ADDRESSES. A computer set up for it also sends Th, its own tailnet addresses,
+ * and the phone answers with Tp, its own ([Tailnet] has the one encoding; either may be empty).
+ * They must be inside the transcript: anything sent after pair-done could be swapped by a party in
+ * the middle, who would then have ITS address pinned.
+ *
+ *   computer -> phone     pair-commit-v4(label)       so the phone knows to commit to Tp
+ *   phone    -> computer  c = H(commit-v4-tag || K || Np || D || S || Tp)
+ *   computer -> phone     pair-reveal-v4(Nh, H, Th)   H empty: the computer has no host key
+ *   phone    -> computer  K, Np, D, S, Tp
+ *   both show             code = H(code-v4-tag || K || Np || Nh || D || S || H || Th || Tp)
+ *
+ *   by QR code:           pair-qr-v4(Nh, H, Th, macC)   macC over Nh || Nc || R || H || Th
+ *   phone    -> computer  K, Np, D, S, Tp, macP         macP over Nh || Nc || K || Np || D || S || Tp
+ *
+ * Everything else is as above. A malformed v4 message, or one of another version in the middle of
+ * a v4 pairing, ENDS the pairing: refusing it quietly would let someone in between push the
+ * computer to a version that says nothing about these addresses. Th is only an offer: the phone
+ * keeps it if the person turns that on, with a fingerprint, before the pairing is finished
+ * ([PairingSession.acceptTailnet]).
  */
 object Pairing {
 
@@ -95,6 +115,11 @@ object Pairing {
      */
     const val EXT_REVEAL_V3 = "pair-reveal-v3@sudostamp"
     const val EXT_QR_COMMIT_V2 = "pair-qr-v2@sudostamp"
+
+    /** Version 4: the tailnet addresses (see the class comment). */
+    const val EXT_COMMIT_V4 = "pair-commit-v4@sudostamp"
+    const val EXT_REVEAL_V4 = "pair-reveal-v4@sudostamp"
+    const val EXT_QR_COMMIT_V4 = "pair-qr-v4@sudostamp"
 
     /** After DONE, while the pairing is still open: the attestation chain of the key just made
      *  (leaf first), for the computer to check against Google's roots. Not in the sudo path. */
@@ -122,6 +147,10 @@ object Pairing {
     private val COMMIT_TAG = "sudostamp-pair-commit-v2\u0000".toByteArray(Charsets.US_ASCII)
     private val CODE_TAG = "sudostamp-pair-code-v2\u0000".toByteArray(Charsets.US_ASCII)
     private val CODE_TAG_V3 = "sudostamp-pair-code-v3\u0000".toByteArray(Charsets.US_ASCII)
+    private val COMMIT_TAG_V4 = "sudostamp-pair-commit-v4\u0000".toByteArray(Charsets.US_ASCII)
+    private val CODE_TAG_V4 = "sudostamp-pair-code-v4\u0000".toByteArray(Charsets.US_ASCII)
+    private val QR_C_TAG_V4 = "sudostamp-qr-commit-v4\u0000".toByteArray(Charsets.US_ASCII)
+    private val QR_P_TAG_V4 = "sudostamp-qr-phone-v4\u0000".toByteArray(Charsets.US_ASCII)
     private val ATTEST_TAG = "sudostamp-attest-challenge-v1\u0000".toByteArray(Charsets.US_ASCII)
     private val QR_HELLO_TAG = "sudostamp-qr-hello-v1\u0000".toByteArray(Charsets.US_ASCII)
     private val QR_HR_TAG = "sudostamp-qr-hello-reply-v1\u0000".toByteArray(Charsets.US_ASCII)
@@ -142,6 +171,17 @@ object Pairing {
     fun qrCommitMacV3(secret: ByteArray, hostNonce: ByteArray, connNonce: ByteArray, reached: ByteArray, hostKey: ByteArray): ByteArray =
         hmac(secret, QR_C_TAG_V2, hostNonce, connNonce, reached, hostKey)
 
+    /** pair-qr-v4: also covers the computer's tailnet addresses. [hostKey] is empty for none. */
+    fun qrCommitMacV4(
+        secret: ByteArray, hostNonce: ByteArray, connNonce: ByteArray, reached: ByteArray, hostKey: ByteArray, hostTailnet: ByteArray,
+    ): ByteArray = hmac(secret, QR_C_TAG_V4, hostNonce, connNonce, reached, hostKey, hostTailnet)
+
+    /** The answer to pair-qr-v4: also covers the phone's tailnet addresses. */
+    fun qrPhoneMacV4(
+        secret: ByteArray, hostNonce: ByteArray, connNonce: ByteArray, keyBlob: ByteArray, phoneNonce: ByteArray,
+        dialled: ByteArray, stable: ByteArray, phoneTailnet: ByteArray,
+    ): ByteArray = hmac(secret, QR_P_TAG_V4, hostNonce, connNonce, keyBlob, phoneNonce, dialled, stable, phoneTailnet)
+
     fun qrPhoneMac(
         secret: ByteArray, hostNonce: ByteArray, connNonce: ByteArray, keyBlob: ByteArray, phoneNonce: ByteArray,
         dialled: ByteArray, stable: ByteArray,
@@ -155,6 +195,9 @@ object Pairing {
 
     fun commitment(keyBlob: ByteArray, phoneNonce: ByteArray, dialled: ByteArray, stable: ByteArray): ByteArray =
         sha256(COMMIT_TAG, keyBlob, phoneNonce, dialled, stable)
+
+    fun commitmentV4(keyBlob: ByteArray, phoneNonce: ByteArray, dialled: ByteArray, stable: ByteArray, phoneTailnet: ByteArray): ByteArray =
+        sha256(COMMIT_TAG_V4, keyBlob, phoneNonce, dialled, stable, phoneTailnet)
 
     /**
      * The attestation challenge of one pairing: H(tag || Np || D || S). The Keystore signs the
@@ -173,9 +216,18 @@ object Pairing {
     fun code(
         keyBlob: ByteArray, phoneNonce: ByteArray, hostNonce: ByteArray, dialled: ByteArray, stable: ByteArray,
         hostKey: ByteArray? = null,
-    ): String {
-        val h = if (hostKey == null) sha256(CODE_TAG, keyBlob, phoneNonce, hostNonce, dialled, stable)
+    ): String = digits(
+        if (hostKey == null) sha256(CODE_TAG, keyBlob, phoneNonce, hostNonce, dialled, stable)
         else sha256(CODE_TAG_V3, keyBlob, phoneNonce, hostNonce, dialled, stable, hostKey)
+    )
+
+    /** The version 4 code: [hostKey] is empty for none, the tailnet fields are [Tailnet.encode]d. */
+    fun codeV4(
+        keyBlob: ByteArray, phoneNonce: ByteArray, hostNonce: ByteArray, dialled: ByteArray, stable: ByteArray,
+        hostKey: ByteArray, hostTailnet: ByteArray, phoneTailnet: ByteArray,
+    ): String = digits(sha256(CODE_TAG_V4, keyBlob, phoneNonce, hostNonce, dialled, stable, hostKey, hostTailnet, phoneTailnet))
+
+    private fun digits(h: ByteArray): String {
         var v = 0L
         for (i in 0 until 8) v = (v shl 8) or (h[i].toLong() and 0xFF)
         return java.lang.Long.remainderUnsigned(v, 1_000_000L).toString().padStart(CODE_DIGITS, '0')
@@ -190,6 +242,26 @@ object Pairing {
      */
     fun cleanLabel(raw: ByteArray): String =
         String(raw, Charsets.US_ASCII).filter { it in ' '..'~' }.trim().take(64).ifEmpty { "a computer" }
+
+    /** pair-reveal-v4 as it came: Nh, H (empty for none) and Th, not judged yet. */
+    class RevealV4(val hostNonce: ByteArray, val hostKey: ByteArray, val tailnet: ByteArray)
+
+    /** Exactly three strings and nothing after them, or null. Never throws. */
+    fun parseRevealV4(r: AgentProtocol.Reader): RevealV4? =
+        strings(r, 3)?.let { (nh, h, th) -> RevealV4(nh, h, th) }
+
+    /** pair-qr-v4 as it came. */
+    class QrCommitV4(val hostNonce: ByteArray, val hostKey: ByteArray, val tailnet: ByteArray, val mac: ByteArray)
+
+    /** Exactly four strings and nothing after them, or null. Never throws. */
+    fun parseQrCommitV4(r: AgentProtocol.Reader): QrCommitV4? =
+        strings(r, 4)?.let { (nh, h, th, mac) -> QrCommitV4(nh, h, th, mac) }
+
+    /** pair-commit-v4's label: exactly one string, or null. Never throws. */
+    fun parseCommitV4(r: AgentProtocol.Reader): ByteArray? = strings(r, 1)?.single()
+
+    private fun strings(r: AgentProtocol.Reader, n: Int): List<ByteArray>? =
+        runCatching { List(n) { r.blob() } }.getOrNull()?.takeIf { r.atEnd() }
 
     /** [tag] then each part as an SSH string: the one transcript encoding (SecretProtocol uses it too). */
     internal fun framed(tag: ByteArray, parts: Array<out ByteArray>): ByteArray {
