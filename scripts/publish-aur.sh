@@ -20,21 +20,14 @@ cd "$(dirname "$0")/.."
 VERSION="${1:-}"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "usage: scripts/publish-aur.sh X.Y.Z" >&2; exit 2; }
 die() { echo "publish-aur: $*" >&2; exit 1; }
+. scripts/release-lib.sh
 command -v makepkg >/dev/null || die "makepkg not found: run this on Arch"
 # sudostamp-desktop builds with cargo: rustup's (~/.cargo/bin) is fine, it need not be on PATH.
 [ -x "$HOME/.cargo/bin/cargo" ] && PATH="$HOME/.cargo/bin:$PATH"
 command -v cargo >/dev/null || die "cargo not found: the desktop package builds with it (pacman -S rust, or rustup)"
-url="https://gitlab.com/ritwick7/sudostamp/-/archive/v$VERSION/sudostamp-v$VERSION.tar.gz"
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
-curl -fsSL "$url" -o "$W/src.tar.gz" || die "cannot download $url (is v$VERSION tagged?)"
-sum="$(sha256sum < "$W/src.tar.gz" | cut -d' ' -f1)"
-# The archive the AUR will build is GitLab's, not ours: it must hold exactly the tagged tree
-# (same files, same bytes) before its checksum is pinned for every user.
-git fetch -q origin "refs/tags/v$VERSION:refs/tags/v$VERSION" 2>/dev/null || true
-git rev-parse -q --verify "v$VERSION^{commit}" >/dev/null || die "no tag v$VERSION here"
-mkdir "$W/gitlab" "$W/tag"
-tar -xzf "$W/src.tar.gz" -C "$W/gitlab" && git archive "v$VERSION" | tar -x -C "$W/tag" || die "cannot unpack the sources"
-diff -rq "$W/gitlab"/*/ "$W/tag/" >/dev/null || die "GitLab's archive of v$VERSION differs from the tag: not publishing it"
+sum=""   # the archive's SHA-256, set by aur_source
+aur_source "$VERSION" "$W"
 
 # served PKG: the version the AUR's own copy of PKG's PKGBUILD names.
 # The AUR's RPC, not cgit's PKGBUILD: cgit caches for minutes, and a fresh push read as "not
@@ -63,8 +56,7 @@ build() {
   local pkg="$1" dir="$2" check="$3" w="$W/$1"
   if [ "$(served "$pkg")" = "$VERSION" ]; then echo "AUR already serves $pkg $VERSION"; return 0; fi
   mkdir -p "$w/build"
-  cp "$dir/PKGBUILD" "$w/PKGBUILD"
-  sed -i "s/^pkgver=.*/pkgver=$VERSION/; s/^pkgrel=.*/pkgrel=1/; s/^sha256sums=.*/sha256sums=('$sum')/" "$w/PKGBUILD"
+  aur_pkgbuild "$dir" "$w/PKGBUILD" "$VERSION" "$sum"
   cp "$w/PKGBUILD" "$w/build/"
   (cd "$w/build" && env -u SSH_AUTH_SOCK -u SSH_AGENT_PID makepkg -f --nodeps --noconfirm >"$w/makepkg.log" 2>&1) || {
     tail -20 "$w/makepkg.log" >&2; die "makepkg failed for $pkg $VERSION: nothing was pushed"; }
@@ -87,7 +79,7 @@ push() {
     cat "$w/ls.err" >&2; die "cannot reach the AUR repository of $pkg"
   fi
   cp "$w/PKGBUILD" "$w/aur/PKGBUILD"
-  (cd "$w/aur" && makepkg --printsrcinfo > .SRCINFO && git add PKGBUILD .SRCINFO && \
+  (cd "$w/aur" && aur_srcinfo && git add PKGBUILD .SRCINFO && \
     git -c user.name="$(git -C "$OLDPWD" config user.name)" -c user.email="$(git -C "$OLDPWD" config user.email)" \
       commit -q -m "$pkg $VERSION")
   GIT_SSH_COMMAND="ssh -o BatchMode=yes" git -C "$w/aur" push -q "ssh://aur@aur.archlinux.org/$pkg.git" HEAD:master 2>"$w/push.err" || {
