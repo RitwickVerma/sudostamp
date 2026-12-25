@@ -92,6 +92,8 @@ again.
 **SBOMs.** `scripts/sbom.py` (Python standard library) writes two CycloneDX 1.5 JSON documents
 during `package`: `sudostamp-vX.Y.Z.apk.cdx.json` and `sudostamp-setup.cdx.json`. They are in
 `SHA256SUMS`, so the installer signature over it covers them, and `publish` uploads and links them.
+On the tag pipeline, `rr-sign` returns the same two files in its signed set and `publish-gitlab`
+uploads and links them under the same names (below).
 
 - The APK one has the APK (version, SHA-256) as its subject and **no runtime dependencies**: the
   subject's `dependsOn` is empty and marked complete, and every component listed is `scope: excluded`:
@@ -126,6 +128,43 @@ existing daily `channels` schedule is untouched (it runs `channels` only).
 
 By hand: `scripts/verify-reproducible.sh X.Y.Z` (needs JDK 17, the SDK and `pip install apksigcopier`);
 add `VERIFY_RELEASE_FILES=1` for the signed-listing checks.
+
+### From the tag pipeline
+
+A `vX.Y.Z` tag pipeline builds everything unsigned (`build-a-srcinfo`, `build-a` -> `dist-a/`). The
+**manual** job `sign` (on the signing host; `scripts/run-ci-job.sh vX.Y.Z sign 180`, or the play
+button) runs `rr-sign`, which builds the same files itself, refuses unless they match `build-a`, asks the phone,
+signs, and updates the AUR and Play; `publish-gitlab` then creates the GitLab Release. The phone's
+prompt names the signing computer: approve only if it is that one and the version is the one you
+asked for. The tag must be master's head.
+
+**When `sign` fails.**
+
+- **Exit 3: signed, but the AUR or Play upload failed.** The job shows as failed (allowed), prints a
+  `SIGNED, but ...` banner and writes `dist-signed/PARTIAL`. `publish-gitlab` still creates the
+  GitLab Release, and adds a line to its description saying the upload failed. Finish by hand: read
+  the `sign` log for which one failed. For the AUR, run `scripts/publish-aur.sh X.Y.Z`. For Play,
+  upload the bundle `rr-sign` signed: it is not one of the Release's files, so get it from the
+  release signer. `scripts/check-channels.sh` confirms. Remove the line from the Release
+  description afterwards.
+- **Exit 2, like any code but 0 and 3:** no signed files are handed on, so `publish-gitlab` has
+  nothing to publish and creates no Release. Read the `sign` log for the reason.
+
+`sign` can only be played once every gating job of the tag pipeline has passed: `android`, `hygiene`,
+`host-e2e` (all seven), `desktop`, `gitleaks`, `semgrep-sast`, `sast-gate`, `release-check`,
+`build-a-srcinfo` and `build-a`. A job added to tag pipelines must be added to its `needs`
+(`tools/test/test_release_publish.sh` fails otherwise). `reproducible` is not one of them: it needs
+the published Release.
+
+The signed set `rr-sign` returns includes `sudostamp-vX.Y.Z.apk.cdx.json` and
+`sudostamp-setup.cdx.json`, both listed in `SHA256SUMS`. `publish-gitlab` uploads and links them
+under the names and links `release.sh publish` uses, and publishes nothing if either is missing, not
+in `SHA256SUMS`, malformed (`scripts/sbom.py check`) or not about the APK or installer beside it
+(`scripts/sbom.py names`). So the release signer needs an `rr-sign` that produces them before the next CI release.
+
+**`scripts/release.sh ship` (above) still works and stays the fallback until two CI releases have
+succeeded.** Keep its keys until then. Use one path per version: do not play `sign` for a tag that
+`ship` is releasing.
 
 ## 3. Signing without publishing (dry run)
 

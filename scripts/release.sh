@@ -52,6 +52,7 @@ cd "$(dirname "$0")/.."
 RELEASE_CERT="7B:CB:0B:51:24:61:97:B9:BB:99:77:9E:09:A3:AD:CB:BA:EB:2D:59:A0:ED:EC:F8:D2:E8:BE:67:84:4D:06:57"
 
 die() { echo "release: $*" >&2; exit 1; }
+. scripts/release-lib.sh
 step() { printf '\n== %s\n' "$*"; }
 USAGE="usage: scripts/release.sh prepare X.Y.Z | package X.Y.Z | publish X.Y.Z | ship X.Y.Z"
 MODE="${1:-}"; VERSION="${2:-}"
@@ -187,11 +188,7 @@ except Exception: print("unknown")')
 fi
 
 # ---------------------------------------------------------------- package: signed build into dist/
-[ -n "${JAVA_HOME:-}" ] || { command -v java >/dev/null && JAVA_HOME=$(dirname "$(dirname "$(readlink -f "$(command -v java)")")"); }
-: "${JAVA_HOME:?set JAVA_HOME to a JDK 17}"
-export JAVA_HOME PATH="$JAVA_HOME/bin:$PATH"
-if [ -z "${ANDROID_HOME:-}" ] && [ -f local.properties ]; then ANDROID_HOME=$(sed -n 's/^sdk\.dir=//p' local.properties); fi
-: "${ANDROID_HOME:?set ANDROID_HOME (or sdk.dir in local.properties)}"
+release_toolchain
 BT="$ANDROID_HOME/build-tools/36.0.0"
 command -v sops >/dev/null || die "sops is not installed"
 
@@ -216,11 +213,7 @@ CODE=$(sed -nE 's/^\s*versionCode = ([0-9]+).*/\1/p' "$GRADLE")
 step "unsigned release build"
 # Before any key is decrypted: Gradle, its plugins and every build dependency run with no secret
 # anywhere on this machine's tmpfs or in the environment. scripts/sign-apk.sh signs afterwards.
-env -u SUDOSTAMP_KEYSTORE ./gradlew -q --no-daemon -Dorg.gradle.java.home="$JAVA_HOME" \
-  ${SUDOSTAMP_GRADLE_ARGS:-} assembleRelease bundleRelease
-UNSIGNED_APK=app/build/outputs/apk/release/app-release-unsigned.apk
-UNSIGNED_AAB=app/build/outputs/bundle/release/app-release.aab
-[ -f "$UNSIGNED_APK" ] && [ -f "$UNSIGNED_AAB" ] || die "the release build left no APK or bundle"
+build_unsigned_release
 
 step "signing material"
 HOMELAB="${SUDOSTAMP_HOMELAB_INFRA:-$PWD/../homelab-infra}"
