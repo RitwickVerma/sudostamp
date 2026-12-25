@@ -45,16 +45,25 @@ W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 # The token goes to curl in a 0600 file: an argument is readable in /proc by anything in the container.
 (umask 077; printf 'JOB-TOKEN: %s\n' "$CI_JOB_TOKEN" > "$W/auth")
 # Before any upload: the registry accepts a second file under the same name, which would replace
-# what an existing Release's links serve. Asked by name, so no page limit hides an old one. Only a
-# 404 means there is none: any other answer stops here.
-TAG_URL=$(python3 -I -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$TAG")
-code=$(curl -sS -H @"$W/auth" -o /dev/null -w '%{http_code}' "$API/releases/$TAG_URL") || \
-  die "cannot ask for the $TAG Release: nothing was uploaded"
-case "$code" in
-  404) ;;
-  200) die "a GitLab Release for $TAG already exists: nothing was uploaded" ;;
-  *) die "asking for the $TAG Release answered HTTP $code: nothing was uploaded" ;;
-esac
+# what an existing Release's links serve. The list, not GET releases/:tag: for a release that does not
+# exist that can answer a job token 403 instead of 404, which would block every release. Read to the
+# end, because an old tag's Release is not on the first page. Anything unexpected stops here.
+page=1 pages=0
+while [ -n "$page" ]; do
+  pages=$((pages + 1))
+  [ "$pages" -le 50 ] || die "more than 50 pages of releases: nothing was uploaded"
+  code=$(curl -sS -H @"$W/auth" -D "$W/headers" -o "$W/releases.json" -w '%{http_code}' \
+    "$API/releases?per_page=100&page=$page") || die "cannot list the releases: nothing was uploaded"
+  [ "$code" = 200 ] || die "page $page of the releases answered HTTP $code: nothing was uploaded"
+  found=$(python3 -I -c 'import json,sys
+print("yes" if any(r["tag_name"] == sys.argv[2] for r in json.load(open(sys.argv[1]))) else "no")' \
+    "$W/releases.json" "$TAG") || die "page $page of the releases is unreadable: nothing was uploaded"
+  [ "$found" = no ] || die "a GitLab Release for $TAG already exists: nothing was uploaded"
+  # Empty on the last page. No such header at all does not say this was the last one.
+  grep -qi '^x-next-page:' "$W/headers" || die "page $page of the releases has no X-Next-Page: nothing was uploaded"
+  page=$(sed -n 's/^[Xx]-[Nn]ext-[Pp]age:[[:space:]]*//p' "$W/headers" | tr -d '\r')
+  [[ "$page" =~ ^[0-9]*$ ]] || die "the releases list names no usable next page: nothing was uploaded"
+done
 
 PKG="$API/packages/generic/sudostamp/$VERSION"
 for f in "${FILES[@]}"; do

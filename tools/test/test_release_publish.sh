@@ -48,15 +48,16 @@ sign_file() { rm -f "$D/$1.sig"; ssh-keygen -Y sign -q -f "$W/key" -n sudostamp-
 resum; sign_file sudostamp-setup.sh; sign_file SHA256SUMS
 cp -r "$D" "$W/good"
 
-# GitLab: answers whether the Release exists (the status in $FAKE/code), records every argument, every
-# request's headers and every write.
+# GitLab: page N of the release list is $FAKE/page.N (default empty), with the status in code.N (200)
+# and X-Next-Page from next.N (empty); with $FAKE/endless every page names a next one. Records every
+# argument, every request's headers and every write.
 cat > "$BIN/curl" <<'SH'
 #!/bin/sh
 printf '%s\n' "$@" >> "$FAKE/argv"
-out=; upload=; data=; status=; auth=
+out=; upload=; data=; status=; auth=; hdr=
 while [ $# -gt 0 ]; do
   case "$1" in
-    -o) out=$2; shift ;; -w) status=1; shift ;; --upload-file) upload=$2; shift ;; --data-binary) data=${2#@}; shift ;;
+    -o) out=$2; shift ;; -D) hdr=$2; shift ;; -w) status=1; shift ;; --upload-file) upload=$2; shift ;; --data-binary) data=${2#@}; shift ;;
     -H) case "$2" in @*) h=$(cat "${2#@}"); stat -c %a "${2#@}" >> "$FAKE/modes" ;; *) h=$2 ;; esac
         case "$h" in JOB-TOKEN:*) auth=$h ;; esac; shift ;;
     -*) ;; *) url=$1 ;;
@@ -66,8 +67,13 @@ done
 echo "$auth" >> "$FAKE/auth"
 if [ -n "$status" ] && [ -z "$upload$data" ]; then
   echo "$url" >> "$FAKE/reads"
-  code=$(cat "$FAKE/code"); printf %s "$code"
-  [ "$code" != 000 ] || exit 7
+  case "$url" in *'/releases?per_page=100&page='*) n=${url##*=} ;; *) printf 404; exit 0 ;; esac
+  code=$(cat "$FAKE/code.$n" 2>/dev/null || echo 200)
+  [ "$code" != 000 ] || { printf 000; exit 7; }
+  next=$(cat "$FAKE/next.$n" 2>/dev/null || true); [ ! -e "$FAKE/endless" ] || next=$((n + 1))
+  printf 'HTTP/2 %s\r\nx-next-page: %s\r\n\r\n' "$code" "$next" > "$hdr"
+  cat "$FAKE/page.$n" > "$out" 2>/dev/null || echo '[]' > "$out"
+  printf %s "$code"
 else
   echo "$url" >> "$FAKE/writes"; [ -z "$data" ] || cp "$data" "$FAKE/release.json"
 fi
@@ -82,7 +88,7 @@ publish() {  # publish [TAG-OF-THE-PIPELINE]
   if grep -qF "$TOKEN" "$W/argv"; then fail "the job token is in curl's arguments"; fi
   return "$rc"
 }
-reset() { rm -rf "$D"; cp -r "$W/good" "$D"; echo 404 > "$W/code"; }
+reset() { rm -rf "$D"; cp -r "$W/good" "$D"; rm -f "$W/endless" "$W"/page.* "$W"/code.* "$W"/next.*; echo '[{"tag_name":"v9.9.8"}]' > "$W/page.1"; }
 refused() {  # refused WHAT MESSAGE [TAG]
   if publish "${3-v9.9.9}"; then fail "published $1"; fi
   grep -qF "$2" "$W/log" || fail "wrong refusal for $1: $(cat "$W/log")"
@@ -95,7 +101,7 @@ publish || fail "publish-gitlab failed: $(cat "$W/log")"
 P=https://gl/api/v4/projects/1
 want="$(for f in sudostamp-v9.9.9.apk sudostamp-setup.sh sudostamp-setup.sh.sig SHA256SUMS SHA256SUMS.sig mapping-v9.9.9.txt "$A" "$H"; do echo "$P/packages/generic/sudostamp/9.9.9/$f"; done; echo "$P/releases")"
 [ "$(cat "$W/writes")" = "$want" ] || fail "wrote: $(cat "$W/writes")"
-[ "$(cat "$W/reads")" = "$P/releases/v9.9.9" ] || fail "asked: $(cat "$W/reads")"
+[ "$(cat "$W/reads")" = "$P/releases?per_page=100&page=1" ] || fail "asked: $(cat "$W/reads")"
 [ "$(sort -u "$W/auth")" = "JOB-TOKEN: $TOKEN" ] || fail "a request went without the job token"
 [ "$(sort -u "$W/modes")" = 600 ] || fail "the token file is not 0600"
 python3 -I - "$W/release.json" <<'PY' || fail "the Release is not what release.sh's readers expect"
@@ -129,9 +135,19 @@ reset; echo tampered > "$D/sudostamp-v9.9.9.apk"; refused "a replaced APK" "does
 reset; echo tampered > "$D/sudostamp-setup.sh"
 resum
 refused "a replaced installer" "does not verify"
-reset; echo 200 > "$W/code"; refused "over an existing Release" "already exists"
-for code in 403 500; do reset; echo "$code" > "$W/code"; refused "after HTTP $code" "answered HTTP $code"; done
-reset; echo 000 > "$W/code"; refused "when GitLab cannot be reached" "cannot ask for the v9.9.9 Release"
+reset; echo '[{"tag_name":"v9.9.9"}]' > "$W/page.1"; refused "over an existing Release" "already exists"
+two_pages() { reset; echo 2 > "$W/next.1"; echo '[{"tag_name":"v9.9.7"}]' > "$W/page.2"; }
+two_pages; echo '[{"tag_name":"v9.9.9"}]' > "$W/page.2"; refused "over a Release on page 2" "already exists"
+two_pages; publish || fail "did not publish with the tag on neither of two pages: $(cat "$W/log")"
+[ "$(cat "$W/reads")" = "$(printf '%s\n' "$P/releases?per_page=100&page=1" "$P/releases?per_page=100&page=2")" ] || fail "asked: $(cat "$W/reads")"
+[ "$(cat "$W/writes")" = "$want" ] || fail "after two pages, wrote: $(cat "$W/writes")"
+for n in 1 2; do
+  for code in 403 404 500; do two_pages; echo "$code" > "$W/code.$n"; refused "after HTTP $code on page $n" "page $n of the releases answered HTTP $code"; done
+done
+reset; echo 000 > "$W/code.1"; refused "when GitLab cannot be reached" "cannot list the releases"
+reset; echo 'not json' > "$W/page.1"; refused "with an unreadable release list" "is unreadable"
+reset; : > "$W/endless"; refused "past 50 pages" "more than 50 pages"
+[ "$(wc -l < "$W/reads")" = 50 ] || fail "read $(wc -l < "$W/reads") pages before giving up"
 # A listed name that only a regex would take for the APK's: each dot replaced by another character.
 reset; twin=sudostamp-v9x9x9xapk; cp "$D/sudostamp-v9.9.9.apk" "$D/$twin"
 (cd "$D" && sha256sum "$twin" sudostamp-setup.sh "$A" "$H" > SHA256SUMS); sign_file SHA256SUMS
