@@ -129,14 +129,14 @@ existing daily `channels` schedule is untouched (it runs `channels` only).
 By hand: `scripts/verify-reproducible.sh X.Y.Z` (needs JDK 17, the SDK and `pip install apksigcopier`);
 add `VERIFY_RELEASE_FILES=1` for the signed-listing checks.
 
-### From the tag pipeline (CT120)
+### From the tag pipeline
 
 A `vX.Y.Z` tag pipeline builds everything unsigned (`build-a-srcinfo`, `build-a` -> `dist-a/`). The
-**manual** job `sign` (CT120; `scripts/run-ci-job.sh vX.Y.Z sign 180`, or the play button) runs
-`rr-sign`, which builds the same files itself, refuses unless they match `build-a`, asks the phone,
-signs, and updates the AUR and Play; `publish-gitlab` then creates the GitLab Release. Approve only
-if the computer is release-runner and the version is the one you asked for. The tag must be
-master's head.
+**manual** job `sign` (on the signing host; `scripts/run-ci-job.sh vX.Y.Z sign 180`, or the play
+button) runs `rr-sign`, which builds the same files itself, refuses unless they match `build-a`, asks the phone,
+signs, and updates the AUR and Play; `publish-gitlab` then creates the GitLab Release. The phone's
+prompt names the signing computer: approve only if it is that one and the version is the one you
+asked for. The tag must be master's head.
 
 `sign` can only be played once every gating job of the tag pipeline has passed: `android`, `hygiene`,
 `host-e2e` (all seven), `desktop`, `gitleaks`, `semgrep-sast`, `sast-gate`, `release-check`,
@@ -148,7 +148,7 @@ The signed set `rr-sign` returns includes `sudostamp-vX.Y.Z.apk.cdx.json` and
 `sudostamp-setup.cdx.json`, both listed in `SHA256SUMS`. `publish-gitlab` uploads and links them
 under the names and links `release.sh publish` uses, and publishes nothing if either is missing, not
 in `SHA256SUMS`, malformed (`scripts/sbom.py check`) or not about the APK or installer beside it
-(`scripts/sbom.py names`). So CT120 needs an `rr-sign` that produces them before the next CI release.
+(`scripts/sbom.py names`). So the release signer needs an `rr-sign` that produces them before the next CI release.
 
 **`scripts/release.sh ship` (above) still works and stays the fallback until two CI releases have
 succeeded.** Keep its keys until then. Use one path per version: do not play `sign` for a tag that

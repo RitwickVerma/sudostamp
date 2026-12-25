@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Everything a release X.Y.Z publishes, built but NOT signed, into dist-a/. No key, no credential,
-# nothing published. The tag pipeline's job build-a runs it; on CT120, rr-sign makes the same files
+# nothing published. The tag pipeline's job build-a runs it; on the signing host, rr-sign makes the same files
 # itself and signs only if the two sets are byte for byte identical, so this is the second opinion.
 #
 #   scripts/release-build.sh X.Y.Z

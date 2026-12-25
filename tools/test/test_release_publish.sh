@@ -7,7 +7,8 @@
 #   3. .gitlab-ci.yml: the sign job runs the one rr-sign command, hands on files only when rr-sign
 #      signed (exit 0 or 3), and it and publish-gitlab run on version tags only;
 #   4. .gitlab-ci.yml: the sign job needs every job of a tag pipeline that gates a release;
-#   5. run-ci-job.sh plays a job that only becomes manual after its needs, once.
+#   5. run-ci-job.sh plays a job that only becomes manual after its needs, once;
+#   6. the release files name no private host (the repository is public).
 # What it cannot show: GitLab's API with a job token, or how GitLab schedules these jobs.
 #
 #   tools/test/test_release_publish.sh      (needs python3-yaml and ssh-keygen)
@@ -231,4 +232,14 @@ ci_job 0 1 created manual success   # waiting for its needs
 ci_job 0 1 manual manual success    # GitLab still says manual just after the play
 ci_job 1 0 created skipped          # a need failed
 ci_job 0 0 success
+# 6. A public repository. The brackets keep these patterns from matching this file itself.
+if git -C "$SRC" grep -nIiE 'CT1[0-9][0-9]|release-[r]unner|prox[m]ox' > "$W/log"; then
+  fail "a private host is named: $(cat "$W/log")"
+fi
+# "homelab" is older than the tag pipeline elsewhere (release.sh's secrets checkout): only its own files.
+{ cat "$SRC"/scripts/{publish-gitlab,release-build,release-lib,release-srcinfo,run-ci-job}.sh
+  sed -n '/^# ---- the tag pipeline/,/^release-check:/p' "$SRC/.gitlab-ci.yml"
+  sed -n '/^### From the tag pipeline/,/^## 3\./p' "$SRC/docs/RELEASING.md"; } > "$W/release-text"
+grep -q '^sign:' "$W/release-text" && grep -q '^### From the tag pipeline' "$W/release-text" || fail "the release sections moved"
+if grep -niE 'home[l]ab' "$W/release-text" > "$W/log"; then fail "the release files name private infrastructure: $(cat "$W/log")"; fi
 echo "test_release_publish: ok"

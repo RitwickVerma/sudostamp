@@ -285,10 +285,10 @@ site:
   if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
 
 # ---- the tag pipeline's half of a release (docs/RELEASING.md "From the tag pipeline")
-# build-a-srcinfo + build-a: everything a release publishes, UNSIGNED. rr-sign on CT120 builds the
-# same files itself and signs only if build-a's are byte for byte equal, so their names and the
-# `dist-a/` path are a contract with it (homelab-infra proxmox/release-runner). No key, no CI/CD
-# variable, nothing published. No cache: a cache written by a branch job must not reach a release
+# build-a-srcinfo + build-a: everything a release publishes, UNSIGNED. rr-sign on the signing host
+# builds the same files itself and signs only if build-a's are byte for byte equal, so their names
+# and the `dist-a/` path are a contract with the release signer. No key, no CI/CD variable, nothing
+# published. No cache: a cache written by a branch job must not reach a release
 # build.
 .release_build:
   stage: test
@@ -328,7 +328,7 @@ build-a:
       - dist-a/
     expire_in: 1 month
 
-# CT120's shell runner. Its one privileged command is rr-sign, which trusts nothing from this job:
+# The release signer, on its shell runner. Its one privileged command is rr-sign, which trusts nothing from this job:
 # it resolves the tag, builds, compares with build-a, and asks the owner's phone before it signs.
 # Then the signed files are copied out (exit 3: signed, but the AUR or Play failed). No checkout.
 # MANUAL, and allowed not to run, while `release.sh ship` is the fallback: ship waits for the tag
