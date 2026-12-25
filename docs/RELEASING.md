@@ -144,8 +144,10 @@ asked for. The tag must be master's head.
   `SIGNED, but ...` banner and writes `dist-signed/PARTIAL`. `publish-gitlab` still creates the
   GitLab Release, and adds a line to its description saying the upload failed. Finish by hand: read
   the `sign` log for which one failed. For the AUR, run `scripts/publish-aur.sh X.Y.Z`. For Play,
-  upload the bundle `rr-sign` signed: it is not one of the Release's files, so get it from the
-  release signer. `scripts/check-channels.sh` confirms. Remove the line from the Release
+  upload the bundle `rr-sign` signed: it is not one of the Release's files. It stays on the release
+  signer at `/var/lib/rr-work/<commit sha>/staged/sudostamp-vX.Y.Z.aab` (exit wipes only the keys),
+  and the next `rr-sign` run empties that folder: copy the bundle off before any rerun.
+  `scripts/check-channels.sh` confirms. Remove the line from the Release
   description afterwards.
 - **Exit 2, like any code but 0 and 3:** no signed files are handed on, so `publish-gitlab` has
   nothing to publish and creates no Release. Read the `sign` log for the reason.
