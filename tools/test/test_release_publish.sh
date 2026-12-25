@@ -48,26 +48,41 @@ sign_file() { rm -f "$D/$1.sig"; ssh-keygen -Y sign -q -f "$W/key" -n sudostamp-
 resum; sign_file sudostamp-setup.sh; sign_file SHA256SUMS
 cp -r "$D" "$W/good"
 
-# GitLab: answers the release list, records every write.
+# GitLab: answers whether the Release exists (the status in $FAKE/code), records every argument, every
+# request's headers and every write.
 cat > "$BIN/curl" <<'SH'
 #!/bin/sh
-out=; upload=; data=
+printf '%s\n' "$@" >> "$FAKE/argv"
+out=; upload=; data=; status=; auth=
 while [ $# -gt 0 ]; do
-  case "$1" in -o) out=$2; shift ;; --upload-file) upload=$2; shift ;; --data-binary) data=${2#@}; shift ;; -H) shift ;; -*) ;; *) url=$1 ;; esac
+  case "$1" in
+    -o) out=$2; shift ;; -w) status=1; shift ;; --upload-file) upload=$2; shift ;; --data-binary) data=${2#@}; shift ;;
+    -H) case "$2" in @*) h=$(cat "${2#@}"); stat -c %a "${2#@}" >> "$FAKE/modes" ;; *) h=$2 ;; esac
+        case "$h" in JOB-TOKEN:*) auth=$h ;; esac; shift ;;
+    -*) ;; *) url=$1 ;;
+  esac
   shift
 done
-case "$url" in
-  *'/releases?per_page=100') cat "$FAKE/releases" > "$out" ;;
-  *) echo "$url" >> "$FAKE/writes"; [ -z "$data" ] || cp "$data" "$FAKE/release.json" ;;
-esac
+echo "$auth" >> "$FAKE/auth"
+if [ -n "$status" ] && [ -z "$upload$data" ]; then
+  echo "$url" >> "$FAKE/reads"
+  code=$(cat "$FAKE/code"); printf %s "$code"
+  [ "$code" != 000 ] || exit 7
+else
+  echo "$url" >> "$FAKE/writes"; [ -z "$data" ] || cp "$data" "$FAKE/release.json"
+fi
 SH
 chmod 755 "$BIN/curl"
+TOKEN=token-that-must-not-reach-argv  # allowlist-secret: a stand-in
 publish() {  # publish [TAG-OF-THE-PIPELINE]
-  : > "$W/writes"
+  local rc=0
+  : > "$W/writes"; : > "$W/reads"; : > "$W/argv"; : > "$W/auth"; : > "$W/modes"
   PATH="$BIN:$PATH" FAKE="$W" CI_COMMIT_TAG="${1-v9.9.9}" CI_API_V4_URL=https://gl/api/v4 CI_PROJECT_ID=1 \
-    CI_PROJECT_URL=https://gl/p CI_JOB_TOKEN=t bash "$R/scripts/publish-gitlab.sh" 9.9.9 "$D" > "$W/log" 2>&1
+    CI_PROJECT_URL=https://gl/p CI_JOB_TOKEN=$TOKEN bash "$R/scripts/publish-gitlab.sh" 9.9.9 "$D" > "$W/log" 2>&1 || rc=$?
+  if grep -qF "$TOKEN" "$W/argv"; then fail "the job token is in curl's arguments"; fi
+  return "$rc"
 }
-reset() { rm -rf "$D"; cp -r "$W/good" "$D"; echo '[{"tag_name":"v9.9.8"}]' > "$W/releases"; }
+reset() { rm -rf "$D"; cp -r "$W/good" "$D"; echo 404 > "$W/code"; }
 refused() {  # refused WHAT MESSAGE [TAG]
   if publish "${3-v9.9.9}"; then fail "published $1"; fi
   grep -qF "$2" "$W/log" || fail "wrong refusal for $1: $(cat "$W/log")"
@@ -80,6 +95,9 @@ publish || fail "publish-gitlab failed: $(cat "$W/log")"
 P=https://gl/api/v4/projects/1
 want="$(for f in sudostamp-v9.9.9.apk sudostamp-setup.sh sudostamp-setup.sh.sig SHA256SUMS SHA256SUMS.sig mapping-v9.9.9.txt "$A" "$H"; do echo "$P/packages/generic/sudostamp/9.9.9/$f"; done; echo "$P/releases")"
 [ "$(cat "$W/writes")" = "$want" ] || fail "wrote: $(cat "$W/writes")"
+[ "$(cat "$W/reads")" = "$P/releases/v9.9.9" ] || fail "asked: $(cat "$W/reads")"
+[ "$(sort -u "$W/auth")" = "JOB-TOKEN: $TOKEN" ] || fail "a request went without the job token"
+[ "$(sort -u "$W/modes")" = 600 ] || fail "the token file is not 0600"
 python3 -I - "$W/release.json" <<'PY' || fail "the Release is not what release.sh's readers expect"
 import json, sys
 r = json.load(open(sys.argv[1]))
@@ -101,8 +119,13 @@ reset; echo tampered > "$D/sudostamp-v9.9.9.apk"; refused "a replaced APK" "does
 reset; echo tampered > "$D/sudostamp-setup.sh"
 resum
 refused "a replaced installer" "does not verify"
-reset; echo '[{"tag_name":"v9.9.9"}]' > "$W/releases"; refused "over an existing Release" "already exists"
-reset; echo 'not json' > "$W/releases"; refused "with an unreadable release list" "already exists"
+reset; echo 200 > "$W/code"; refused "over an existing Release" "already exists"
+for code in 403 500; do reset; echo "$code" > "$W/code"; refused "after HTTP $code" "answered HTTP $code"; done
+reset; echo 000 > "$W/code"; refused "when GitLab cannot be reached" "cannot ask for the v9.9.9 Release"
+# A listed name that only a regex would take for the APK's: each dot replaced by another character.
+reset; twin=sudostamp-v9x9x9xapk; cp "$D/sudostamp-v9.9.9.apk" "$D/$twin"
+(cd "$D" && sha256sum "$twin" sudostamp-setup.sh "$A" "$H" > SHA256SUMS); sign_file SHA256SUMS
+refused "with only a look-alike of the APK listed" "SHA256SUMS does not list sudostamp-v9.9.9.apk"
 # The SBOMs. Where the files or SHA256SUMS change on purpose, they are listed and signed again, so
 # that the refusal is the one named and not the checksum's or the signature's.
 for s in "$A" "$H"; do
@@ -194,13 +217,15 @@ sed -i "s#/var/lib/rr-out/#$W/rr-out/#" "$W/sign.sh"
 cat > "$BIN/sudo" <<'SH'
 #!/bin/sh
 echo "$*" >> "$FAKE/sudo.log"
+cat > "$FAKE/sudo.stdin"
 exit "$RC"
 SH
 chmod 755 "$BIN/sudo"
 mkdir -p "$W/rr-out/9.9.9" "$W/job/dist-signed"; echo signed > "$W/rr-out/9.9.9/SHA256SUMS"
 for rc in 0 3 2; do
   echo stale > "$W/job/dist-signed/from-an-earlier-tag"; : > "$W/sudo.log"
-  got=0; (cd "$W/job" && PATH="$BIN:$PATH" FAKE="$W" RC=$rc CI_COMMIT_TAG=v9.9.9 CI_PIPELINE_ID=77 bash "$W/sign.sh") || got=$?
+  got=0; (cd "$W/job" && PATH="$BIN:$PATH" FAKE="$W" RC=$rc CI_COMMIT_TAG=v9.9.9 CI_PIPELINE_ID=77 bash "$W/sign.sh" <<< "the rest of the runner's script") || got=$?
+  [ ! -s "$W/sudo.stdin" ] || fail "rr-sign can read the job's stdin"
   [ "$got" = "$rc" ] || fail "the sign job exits $got when rr-sign exits $rc"
   [ "$(cat "$W/sudo.log")" = "-n -u signer /usr/local/sbin/rr-sign sudostamp 9.9.9 77" ] || fail "sign ran: $(cat "$W/sudo.log")"
   if [ "$rc" = 2 ]; then expect=; else expect=SHA256SUMS; fi

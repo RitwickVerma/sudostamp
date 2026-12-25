@@ -20,7 +20,9 @@ FILES=("sudostamp-$TAG.apk" sudostamp-setup.sh sudostamp-setup.sh.sig SHA256SUMS
   "sudostamp-$TAG.apk.cdx.json" sudostamp-setup.cdx.json)
 for f in "${FILES[@]}"; do [ -s "$DIR/$f" ] || die "$DIR/$f is missing: nothing was published"; done
 for f in "sudostamp-$TAG.apk" sudostamp-setup.sh "sudostamp-$TAG.apk.cdx.json" sudostamp-setup.cdx.json; do
-  grep -qE "^[0-9a-f]{64}  $f\$" "$DIR/SHA256SUMS" || die "SHA256SUMS does not list $f"
+  # Compared as text: in a regex the dots of the name would match any character.
+  awk -v n="$f" 'length($1) == 64 && $1 !~ /[^0-9a-f]/ && $0 == $1 "  " n { found = 1 } END { exit !found }' \
+    "$DIR/SHA256SUMS" || die "SHA256SUMS does not list $f"
 done
 (cd "$DIR" && sha256sum -c --quiet SHA256SUMS) || die "SHA256SUMS does not match the files"
 for f in sudostamp-setup.sh SHA256SUMS; do
@@ -35,19 +37,24 @@ for f in "sudostamp-$TAG.apk" sudostamp-setup.sh; do
 done
 
 API="$CI_API_V4_URL/projects/$CI_PROJECT_ID"
-AUTH="JOB-TOKEN: $CI_JOB_TOKEN"
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
+# The token goes to curl in a 0600 file: an argument is readable in /proc by anything in the container.
+(umask 077; printf 'JOB-TOKEN: %s\n' "$CI_JOB_TOKEN" > "$W/auth")
 # Before any upload: the registry accepts a second file under the same name, which would replace
-# what an existing Release's links serve. The list, because asking for one missing release can
-# answer 403 as well as 404.
-curl -fsS -H "$AUTH" "$API/releases?per_page=100" -o "$W/releases.json" || die "cannot list the releases"
-python3 -I -c 'import json,sys
-sys.exit(any(r["tag_name"] == sys.argv[2] for r in json.load(open(sys.argv[1]))))' "$W/releases.json" "$TAG" || \
-  die "a GitLab Release for $TAG already exists (or the list is unreadable): nothing was uploaded"
+# what an existing Release's links serve. Asked by name, so no page limit hides an old one. Only a
+# 404 means there is none: any other answer stops here.
+TAG_URL=$(python3 -I -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$TAG")
+code=$(curl -sS -H @"$W/auth" -o /dev/null -w '%{http_code}' "$API/releases/$TAG_URL") || \
+  die "cannot ask for the $TAG Release: nothing was uploaded"
+case "$code" in
+  404) ;;
+  200) die "a GitLab Release for $TAG already exists: nothing was uploaded" ;;
+  *) die "asking for the $TAG Release answered HTTP $code: nothing was uploaded" ;;
+esac
 
 PKG="$API/packages/generic/sudostamp/$VERSION"
 for f in "${FILES[@]}"; do
-  curl -fsS -H "$AUTH" --upload-file "$DIR/$f" "$PKG/$f" >/dev/null || die "upload of $f failed"
+  curl -fsS -H @"$W/auth" --upload-file "$DIR/$f" "$PKG/$f" >/dev/null || die "upload of $f failed"
 done
 APK_SHA=$(awk -v f="sudostamp-$TAG.apk" '$2==f{print $1}' "$DIR/SHA256SUMS")
 CERT=$(sed -n 's/^RELEASE_CERT="\(.*\)"$/\1/p' scripts/release.sh)
@@ -85,6 +92,6 @@ print(json.dumps({"tag_name": tag, "name": f"SudoStamp {tag}", "description": no
     link("sudostamp-setup.cdx.json", "/sudostamp-setup.cdx.json"),
 ]}}))
 PY
-curl -fsS -H "$AUTH" -H "Content-Type: application/json" --data-binary "@$W/release.json" "$API/releases" >/dev/null || \
+curl -fsS -H @"$W/auth" -H "Content-Type: application/json" --data-binary "@$W/release.json" "$API/releases" >/dev/null || \
   die "creating the Release failed"
 echo "publish-gitlab: $CI_PROJECT_URL/-/releases/$TAG"
