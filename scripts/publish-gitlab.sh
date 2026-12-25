@@ -36,6 +36,10 @@ for f in "sudostamp-$TAG.apk" sudostamp-setup.sh; do
   python3 -I scripts/sbom.py names "$DIR/$sbom" "$(sha256sum < "$DIR/$f" | cut -d' ' -f1)" || die "$sbom does not name $f"
 done
 
+# rr-sign exit 3: what it signed is good and is published all the same, with a note saying so.
+PARTIAL=""
+if [ -f "$DIR/PARTIAL" ]; then cat "$DIR/PARTIAL"; PARTIAL=1; fi
+
 API="$CI_API_V4_URL/projects/$CI_PROJECT_ID"
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 # The token goes to curl in a 0600 file: an argument is readable in /proc by anything in the container.
@@ -58,9 +62,9 @@ for f in "${FILES[@]}"; do
 done
 APK_SHA=$(awk -v f="sudostamp-$TAG.apk" '$2==f{print $1}' "$DIR/SHA256SUMS")
 CERT=$(sed -n 's/^RELEASE_CERT="\(.*\)"$/\1/p' scripts/release.sh)
-python3 -I - "$TAG" "$CI_PROJECT_URL" "$PKG" "$APK_SHA" "$CERT" "$(cat keys/allowed_signers)" > "$W/release.json" <<'PY'
+python3 -I - "$TAG" "$CI_PROJECT_URL" "$PKG" "$APK_SHA" "$CERT" "$(cat keys/allowed_signers)" "$PARTIAL" > "$W/release.json" <<'PY'
 import json, sys
-tag, url, pkg, apk_sha, cert, signers = sys.argv[1:]
+tag, url, pkg, apk_sha, cert, signers, partial = sys.argv[1:]
 perm = url + "/-/releases/permalink/latest/downloads"
 notes = f"""**Phone:** `sudostamp-{tag}.apk` (SHA-256 `{apk_sha}`), signed by the release key `{cert}`.
 
@@ -76,6 +80,8 @@ ssh-keygen -Y verify -f sudostamp.signers -I sudostamp-release -n sudostamp-rele
 **Supply chain:** `sudostamp-{tag}.apk.cdx.json` and `sudostamp-setup.cdx.json` are CycloneDX SBOMs, listed in the signed `SHA256SUMS`.
 
 Changes: [CHANGELOG.md]({url}/-/blob/{tag}/CHANGELOG.md)."""
+if partial:
+    notes += "\n\nAUR or Play upload failed at release time; see the pipeline"
 def link(name, path=None, kind="other"):
     d = {"name": name, "url": f"{pkg}/{name}", "link_type": kind}
     if path:

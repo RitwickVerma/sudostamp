@@ -138,6 +138,17 @@ signs, and updates the AUR and Play; `publish-gitlab` then creates the GitLab Re
 prompt names the signing computer: approve only if it is that one and the version is the one you
 asked for. The tag must be master's head.
 
+**When `sign` fails.**
+
+- **Exit 3: signed, but the AUR or Play upload failed.** The job shows as failed (allowed), prints a
+  `SIGNED, but ...` banner and writes `dist-signed/PARTIAL`. `publish-gitlab` still creates the
+  GitLab Release, and adds a line to its description saying the upload failed. Finish by hand: read
+  the `sign` log for which one failed, then `scripts/publish-aur.sh X.Y.Z` for the AUR, or upload
+  the signed bundle to Play (section 2); `scripts/check-channels.sh` confirms. Remove the line from
+  the Release description afterwards.
+- **Exit 2, like any code but 0 and 3:** no signed files are handed on, so `publish-gitlab` has
+  nothing to publish and creates no Release. Read the `sign` log for the reason.
+
 `sign` can only be played once every gating job of the tag pipeline has passed: `android`, `hygiene`,
 `host-e2e` (all seven), `desktop`, `gitleaks`, `semgrep-sast`, `sast-gate`, `release-check`,
 `build-a-srcinfo` and `build-a`. A job added to tag pipelines must be added to its `needs`

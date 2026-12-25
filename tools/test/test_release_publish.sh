@@ -111,6 +111,16 @@ assert [(l["name"], l["url"], l["link_type"]) for l in r["assets"]["links"][6:]]
     (n, pkg + n, "other") for n in ("sudostamp-v9.9.9.apk.cdx.json", "sudostamp-setup.cdx.json")]
 PY
 
+if grep -q 'upload failed' "$W/release.json"; then fail "a complete release is described as partial"; fi
+# rr-sign exit 3: published all the same, and said in the log and on the Release.
+reset; echo 'SIGNED, but the AUR or Play upload failed: test' > "$D/PARTIAL"
+publish || fail "publish-gitlab refused a partial release: $(cat "$W/log")"
+[ "$(cat "$W/writes")" = "$want" ] || fail "a partial release wrote: $(cat "$W/writes")"
+grep -qF 'SIGNED, but the AUR or Play upload failed: test' "$W/log" || fail "PARTIAL was not printed"
+python3 -I -c 'import json,sys
+sys.exit(not json.load(open(sys.argv[1]))["description"].endswith("\n\nAUR or Play upload failed at release time; see the pipeline"))' \
+  "$W/release.json" || fail "the Release does not say the upload failed"
+
 # 2. refusals
 refused "from a branch pipeline" "not the v9.9.9 tag pipeline" ""
 refused "from another tag's pipeline" "not the v9.9.9 tag pipeline" v9.9.8
@@ -224,12 +234,16 @@ chmod 755 "$BIN/sudo"
 mkdir -p "$W/rr-out/9.9.9" "$W/job/dist-signed"; echo signed > "$W/rr-out/9.9.9/SHA256SUMS"
 for rc in 0 3 2; do
   echo stale > "$W/job/dist-signed/from-an-earlier-tag"; : > "$W/sudo.log"
-  got=0; (cd "$W/job" && PATH="$BIN:$PATH" FAKE="$W" RC=$rc CI_COMMIT_TAG=v9.9.9 CI_PIPELINE_ID=77 bash "$W/sign.sh" <<< "the rest of the runner's script") || got=$?
+  got=0; rm -f "$W/job/dist-signed/PARTIAL"; (cd "$W/job" && PATH="$BIN:$PATH" FAKE="$W" RC=$rc CI_COMMIT_TAG=v9.9.9 CI_PIPELINE_ID=77 bash "$W/sign.sh" <<< "the rest of the runner's script" > "$W/log") || got=$?
   [ ! -s "$W/sudo.stdin" ] || fail "rr-sign can read the job's stdin"
   [ "$got" = "$rc" ] || fail "the sign job exits $got when rr-sign exits $rc"
   [ "$(cat "$W/sudo.log")" = "-n -u signer /usr/local/sbin/rr-sign sudostamp 9.9.9 77" ] || fail "sign ran: $(cat "$W/sudo.log")"
-  if [ "$rc" = 2 ]; then expect=; else expect=SHA256SUMS; fi
-  [ "$(ls "$W/job/dist-signed")" = "$expect" ] || fail "after rr-sign exit $rc, dist-signed holds: $(ls "$W/job/dist-signed")"
+  case "$rc" in 0) expect=SHA256SUMS ;; 3) expect=$'PARTIAL\nSHA256SUMS' ;; *) expect= ;; esac
+  if [ "$rc" = 3 ]; then
+    banner='SIGNED, but the AUR or Play upload failed: the GitLab Release will still be created; finish AUR/Play by hand, see docs/RELEASING.md'
+    [ "$(cat "$W/job/dist-signed/PARTIAL")" = "$banner" ] && grep -qxF "$banner" "$W/log" || fail "exit 3 is quiet"
+  fi
+  [ "$(LC_ALL=C ls "$W/job/dist-signed")" = "$expect" ] || fail "after rr-sign exit $rc, dist-signed holds: $(ls "$W/job/dist-signed")"
 done
 # 5. run-ci-job.sh: glab answers with the next status in $W/statuses each time the job is read.
 cp scripts/run-ci-job.sh "$R/scripts/"
