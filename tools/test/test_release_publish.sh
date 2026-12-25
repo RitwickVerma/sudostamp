@@ -275,7 +275,7 @@ ci_job 0 0 success
 if git -C "$SRC" grep -nIiE 'CT1[0-9][0-9]|release-[r]unner|prox[m]ox' > "$W/log"; then
   fail "a private host is named: $(cat "$W/log")"
 fi
-# "homelab" is older than the tag pipeline elsewhere (release.sh's secrets checkout): only its own files.
+# The infrastructure's name is older than the tag pipeline elsewhere (release.sh's secrets checkout): only its own files.
 { cat "$SRC"/scripts/{publish-gitlab,release-build,release-lib,release-srcinfo,run-ci-job}.sh
   sed -n '/^# ---- the tag pipeline/,/^release-check:/p' "$SRC/.gitlab-ci.yml"
   sed -n '/^### From the tag pipeline/,/^## 3\./p' "$SRC/docs/RELEASING.md"; } > "$W/release-text"
