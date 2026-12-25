@@ -24,6 +24,23 @@ Checked on the JVM and against fake phones only. **Not run on an emulator, a pho
 | **Not yet verified:** the switch and its fingerprint prompt, *Finish* by QR code, *Turn off*, the *Over Tailscale* label, `AgentService`'s wiring | emulator (pending) | |
 | **Not yet verified:** a sudo approved with the phone on mobile data; another tailnet node refused; Android's own view of the VPN network | a phone and a computer on one tailnet (pending) | |
 
+## Unreleased — the phone over a tailnet, computer side (branch `feat/tailnet-host-path`)
+
+Checked in a Debian 12 container with mock phones on two loopback addresses, and by unit tests. The app's
+and `pair.py`'s side (pairing v4) is a separate branch; here a wrapper around `pair.py` plays its options.
+
+| What | How | Result |
+|---|---|---|
+| host e2e, Debian 12 | `tools/test/e2e.sh`, real libpam and sudo | 334 passed, 0 failed |
+| LAN approves | step 12k (a) | sudo runs; tailnet address never dialled |
+| LAN denies, tailnet phone would approve | 12k (b) | no sudo without the password, password works; tailnet address never dialled |
+| LAN dead (another key, silent, gone), tailnet approves | 12k (c) | sudo runs with no password, one request |
+| both silent | 12k (d) | probes waited 1.50 s and 2.50 s; password works; whole sudo 4.3 s |
+| no tailnet address | 12k (e); block text against 2.1.0's `install.sh`, 5 layouts | same results, byte-identical block |
+| `setup --tailnet` | step 12l | both own addresses handed over, first phone address applied; none reported, or no answer there: LAN-only with a warning, also as JSON; missing tailscale, wrong ranges, a zone id, `--key`: exit 2 |
+| mutants | 20 on the installer, probe and `ask`; 7 on the desktop; 10 in the container, among them the LAN line as plain `sufficient`, `default=1`, `die`, `ok` | all red |
+| **Not yet verified:** the other six images; real pairing v4; a real tailnet with the phone on mobile data | CI; after both branches merge; owner | whether 2.5 s is enough for a first packet through a relay to a dozing phone |
+
 ## Unreleased — insistent approval alert (branch `feat/insistent-approval-alert`)
 
 Checked on the JVM only (`ApprovalAlertTest`: channel ids, vibration, tone order, ring, quiet and

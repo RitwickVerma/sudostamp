@@ -51,6 +51,50 @@ Android app
 SSH2_AGENT_SIGN_RESPONSE  ->  pam_rssh verifies -> exit 0 -> sudo granted
 ```
 
+## LAN first, then the tailnet (optional, Linux only)
+
+With `setup --tailnet` (or `--tailnet-phone` on `stage`, `test`, `apply`) the computer holds two
+addresses for the phone: the LAN one and one on the user's tailnet. pam_rssh dials one address, so the
+block has the probe and pam_rssh twice, wired so that **at most one of them ever asks the phone**:
+
+```
+auth [success=ignore ignore=ignore default=1]            probe first phone=<LAN> budget=1.5
+auth [success=done new_authtok_reqd=done default=2]      pam_rssh <LAN>
+auth [success=ignore ignore=ignore default=1]            probe phone=<tailnet> budget=2.5
+auth sufficient                                          pam_rssh <tailnet>
+auth [success=ignore ignore=ignore default=ignore]       probe after
+```
+
+| LAN | tailnet | what happens |
+|---|---|---|
+| approves | - | done; the tailnet address is not dialled |
+| denies, or no answer in time | - | `default=2` jumps over the tailnet pair, to the password: one Deny is the answer |
+| not there, silent, or without this user's key | approves / denies | asked there, once |
+| not there | not there | the password, after at most 4 s of waiting |
+
+- **Why `default=2`.** The LAN line is `sufficient` in everything but failure. Plain `sufficient`
+  (`default=ignore`) would carry on to the tailnet probe, which succeeds, and the phone would ring
+  again right after a Deny. `die` or `bad` would stop that but also fail the stack for good, so the
+  password could not save it. A jump taken in `pam_authenticate` leaves the result undecided, like
+  `ignore` (libpam, `_pam_dispatch_aux`); only in `pam_setcred` does it count as `ok`, and there pam_rssh
+  always answers success. It must have two lines to jump over, or libpam fails the stack ("bad jump").
+- **Budget.** The probes' waits are 1.5 s and 2.5 s: a phone on this LAN answers in milliseconds, a
+  first packet through a tailnet may need a relay. The sum is the 4 s a dead phone has always cost
+  (starting processes comes on top: a whole sudo with both addresses silent took 4.3 s in the e2e
+  test, password included). pam_rssh's own
+  timeouts are unchanged and apply only to a phone that passed its probe.
+- **Which address.** Only inside 100.64.0.0/10 or fd7a:115c:a1e0::/48, where Tailscale binds an address
+  to one node's key. The installer refuses anything else. `setup --tailnet` learns it through pairing
+  (the phone reports its own, inside what the code covers); if the phone's Tailscale is off just then
+  the result is LAN-only, with a warning. The phone reports its address whatever the person chose there,
+  so setup then runs the probe's check on it, with the key just paired: a phone where Tailscale was not
+  turned on for this computer does not answer, and the result is LAN-only too, saying so.
+- **Not on macOS or FreeBSD.** OpenPAM cannot skip a line, so neither "not there" nor "already
+  denied" could skip the second one. The installer refuses the option there.
+- **Readers of the block** (`doctor`, `sudostamp ask --check`, the tray) take the first pam_rssh line as
+  the LAN address and the second as the tailnet one, and call the phone ready if either answers.
+- Without a tailnet address the block is what it was, byte for byte.
+
 ## The desktop's two side channels (1.6)
 
 The optional desktop app (docs/DESKTOP.md) lives entirely outside the authentication path. Two
@@ -61,7 +105,7 @@ phone:
   `/run/user/<uid>/sudostamp/events.sock`, and a hook line after pam_rssh sends `not-approved`
   when the phone path did not authenticate. The hook's PAM control is
   `[success=ignore ignore=ignore default=ignore]`, so it cannot change the stack's result. One
-  file, three modes (`sudostamp-probe`, `... after`, `... check`), so the bundle and the packages
+  file, four modes (`sudostamp-probe`, `... first`, `... after`, `... check`), so the bundle and the packages
   carry the same single helper as before. The datagram carries the sudo's command line, which
   pam_rssh never gives the phone.
 - **Pause.** The same probe reads `/run/user/<uid>/sudostamp/paused` before dialling the phone:
@@ -154,7 +198,8 @@ only a request the app makes.
 - The notification cannot say *which* command is being authorised: pam_rssh sends
   only opaque signing data. We show the computer (by its key) + address + time, which is all
   that is knowable.
-- Upstream pam_rssh has no socket timeout. The probe bounds a dead or silent phone at 4 s, and
+- Upstream pam_rssh has no socket timeout. The probe bounds a dead or silent phone at 4 s (with a
+  tailnet address the two probes share it, 1.5 s and 2.5 s), and
   the pam_rssh the installer builds has the timeouts of `tools/patches/pam_rssh-timeouts.patch`
   (connect 5 s, list 10 s, sign 75 s: it must exceed the app's 60 s `APPROVAL_TIMEOUT_MS`), so a
   peer that answers the probe and then stalls holds sudo for at most 75 s. That does not hold

@@ -35,6 +35,61 @@ class Block(unittest.TestCase):
         self.assertEqual(ask.block_settings(t)[0], "[fd00::5]:7777")
 
 
+TWO = """#%PAM-1.0
+# >>> SudoStamp >>> managed by tools/install.sh; 'install.sh rollback' removes it
+auth       [success=ignore ignore=ignore default=1]  pam_exec.so quiet {p} first phone=192.0.2.20:7777 keys=/k budget=1.5
+auth       [success=done new_authtok_reqd=done default=2]   pam_rssh.so ssh_agent_addr=192.0.2.20:7777 auth_key_file=/k/${{user}}.keys cue
+auth       [success=ignore ignore=ignore default=1]  pam_exec.so quiet {p} phone=100.64.0.10:7777 keys=/k budget=2.5
+auth       sufficient   pam_rssh.so ssh_agent_addr=100.64.0.10:7777 auth_key_file=/k/${{user}}.keys cue
+auth       [success=ignore ignore=ignore default=ignore]  pam_exec.so quiet {p} after phone=192.0.2.20:7777 keys=/k
+# <<< SudoStamp <<<
+"""
+
+
+class TwoAddresses(unittest.TestCase):
+    """A block with a tailnet address: ready if either answers, asked as sudo's own probes ask."""
+
+    LAN = ["phone=192.0.2.20:7777", "keys=/k", "budget=1.5"]
+    TAILNET = ["phone=100.64.0.10:7777", "keys=/k", "budget=2.5"]
+
+    def test_the_probes_are_read_in_order_and_the_hook_is_not_one(self):
+        text = TWO.format(p=ask.PROBE)
+        self.assertEqual(ask.block_checks(text), [self.LAN, self.TAILNET])
+        self.assertEqual(ask.block_settings(text), ("192.0.2.20:7777", "/k"))
+        self.assertEqual(ask.block_checks(BLOCK), [["phone=[fd00::5]:7777", "keys=/etc/authorized_keys"]])
+
+    def ready(self, answering, text=TWO):
+        """The probe calls ready() makes when only [answering] has the key, and its refusal, if any."""
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            probe, log, pam = (os.path.join(d, n) for n in ("probe", "log", "pam"))
+            with open(probe, "w") as f:
+                f.write('#!/bin/sh\necho "$@" >> %s\ncase "$2" in %s) exit 0;; esac\nexit 1\n'
+                        % (log, "phone=" + answering))
+            os.chmod(probe, 0o755)
+            with open(pam, "w") as f:
+                f.write(text.format(p=probe))
+            refusal = None
+            with mock.patch.multiple(ask, PROBE=probe, PAM=pam, root_safe=lambda p: True, sudo_rs=lambda: False,
+                                     asks_for_approval=lambda: True, paused=lambda uid: False):
+                try:
+                    ask.ready("user", 1)
+                except ask.Stop as e:
+                    self.assertEqual(e.code, ask.NOT_READY)
+                    refusal = e.reason
+            with open(log) as f:
+                return [l.split() for l in f], refusal
+
+    def test_ready_if_either_answers(self):
+        self.assertEqual(self.ready("192.0.2.20:7777"), ([["check"] + self.LAN], None))
+        self.assertEqual(self.ready("100.64.0.10:7777"), ([["check"] + self.LAN, ["check"] + self.TAILNET], None))
+
+    def test_not_ready_if_neither_does_and_both_are_named(self):
+        calls, refusal = self.ready("nobody")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("192.0.2.20:7777 or 100.64.0.10:7777", refusal)
+
+
 class Pause(unittest.TestCase):
     def test_semantics_match_the_probe(self):
         d = tempfile.mkdtemp()

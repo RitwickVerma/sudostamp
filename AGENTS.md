@@ -45,6 +45,7 @@ python3 tools/verify_ssh_sig.py app/build/sshcheck   # AFTER the unit tests
 python3 tools/check-secrets.py --all
 shellcheck -S warning tools/*.sh scripts/*.sh tools/test/*.sh
 python3 -I tools/test/test_pair.py && python3 -I tools/test/test_fuzz_pair.py   # CI hygiene
+python3 -I tools/test/test_install_tailnet.py        # the two-address PAM block, as text (e2e runs it for real)
 python3 -I tools/test/test_secret.py && python3 -I tools/test/test_secret_input.py  # need python3-cryptography
 python3 -I tools/verify_secret_seal.py app/build/secretcheck   # AFTER the unit tests: phone's HPKE opened by pyca
 SUDOSTAMP_ONLINE=1 python3 -I tools/test/test_sbom.py                          # online: pam_rssh Cargo.lock pin
@@ -291,3 +292,6 @@ installer built: `uninstall` removes only that, `doctor` reads the patch state f
 34. Mutation runs on Python: run with `python3 -B` and no `__pycache__`. Two mutants of the same size
     written within one second reuse the first one's bytecode (the cache checks mtime and size), and
     the second "result" is the first mutant's.
+35. The two-address PAM block (docs/DESIGN.md, "LAN first, then the tailnet") counts lines: `default=1`
+    skips one pam_rssh, `default=2` skips the tailnet pair. A line added inside it means recounting;
+    e2e step 12k shows a wrong count as a second prompt after a Deny, or a password that fails.

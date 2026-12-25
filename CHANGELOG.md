@@ -8,7 +8,8 @@ Versions are the app's `versionName`. The host-side tooling is versioned with th
 - The phone can now accept a computer over Tailscale (or headscale) when it is not on the same
   network. It is off unless you turn it on, for one computer at a time: pair the computer again with
   its Tailscale addresses, and the phone shows *Also accept this computer over Tailscale*. Turning
-  that on needs your fingerprint. The computer's side of this (`setup`) is not in this change yet.
+  that on needs your fingerprint. On a Linux computer, set it up with `sudo sudostamp setup --tailnet`
+  (below).
 - Only that computer's exact addresses are accepted, never the whole tailnet. Over Tailscale it can
   ask only in its own name, and it cannot pair. Every request still needs your fingerprint, and the
   approval screen says *Over Tailscale*.
@@ -17,6 +18,19 @@ Versions are the app's `versionName`. The host-side tooling is versioned with th
 - *Turn off* in the list of computers stops it at once. To turn it on again, pair again.
 - Secret requests (`sudostamp input`) work over Tailscale too, for a computer you accepted that way.
 - Nothing changes for computers you have already paired, or on your own network.
+
+### Away from home, over your tailnet (Linux computers)
+- **`sudo sudostamp setup --tailnet`** pairs as usual and also remembers the phone's Tailscale address.
+  Sudo still asks over the LAN first; only when the phone is not there does it try the tailnet. A
+  Deny is final: the phone is never asked a second time over the other path. It needs an app that
+  supports it, Tailscale on both devices, and pairing again. If the phone's Tailscale is off while
+  pairing, or you did not turn it on for this computer on the phone, setup says so and stays LAN-only.
+- `stage`, `test` and `apply` take the address by hand: `--tailnet-phone 100.64.0.10:7777`. Only
+  Tailscale's own ranges are accepted.
+- With no phone at either address the password prompt still comes after about 4 seconds.
+- `doctor`, `sudostamp ask --check` and the desktop app check both addresses: ready if either answers.
+- Not on macOS or FreeBSD, whose PAM cannot skip a line. Without the option nothing changes: the
+  lines in sudo's PAM file are the same as before.
 
 ## 2.1.0 — 2026-12-17
 

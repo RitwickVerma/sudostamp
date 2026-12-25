@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drive `install.sh setup --phone ADDR --json` the way the desktop app does, for the e2e test.
 
-    drive_setup.py INSTALL_SH ADDR CODEFILE TRANSCRIPT [--wrong-code] [--qr SECRET]
+    drive_setup.py INSTALL_SH ADDR CODEFILE TRANSCRIPT [--wrong-code] [--qr SECRET] [--tailnet]
 
 With --qr, `setup --json --qr` gets SECRET as its first line of stdin (the desktop app's QR code)
 and nothing asks for a code.
@@ -26,7 +26,8 @@ def main():
     install, addr, codefile, transcript = sys.argv[1:5]
     wrong = "--wrong-code" in sys.argv[5:]
     qr = sys.argv[sys.argv.index("--qr") + 1] if "--qr" in sys.argv[5:] else None
-    p = subprocess.Popen([install, "setup", "--phone", addr, "--json"] + (["--qr"] if qr else []),
+    p = subprocess.Popen([install, "setup", "--phone", addr, "--json"] + (["--qr"] if qr else [])
+                         + (["--tailnet"] if "--tailnet" in sys.argv[5:] else []),
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(transcript + ".stderr", "wb"))
     if qr:
         p.stdin.write((qr + "\n").encode())

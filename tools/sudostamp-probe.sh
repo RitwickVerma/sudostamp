@@ -6,6 +6,10 @@
 #   auth  sufficient                                pam_rssh.so ...
 #   auth  [success=ignore ignore=ignore default=ignore]  pam_exec.so quiet <this> after phone=<addr> keys=<dir>
 #
+# With a second, tailnet address (install.sh --tailnet-phone) there are two probe + pam_rssh pairs, LAN
+# then tailnet; the LAN one is called as `first ... budget=1.5`, the tailnet one with `budget=2.5`
+# (docs/DESIGN.md, "LAN first, then the tailnet").
+#
 # key=value, not bare values: Linux-PAM reads an argument that STARTS with "[" as bracket-
 # quoted, so a bare "[fd00::1]:7777" would arrive mangled (pam_rssh's ssh_agent_addr=[...] is
 # safe for the same reason).
@@ -20,11 +24,16 @@
 # never come. This check bounds that at a few seconds. (It is not a defence against something
 # that answers here and then stalls pam_rssh; that needs a timeout in pam_rssh itself.)
 #
-# THREE MODES, one file (so the bundle and the packages carry one helper, not two):
+# FOUR MODES, one file (so the bundle and the packages carry one helper, not two):
 #   (none)  before pam_rssh: the pause flag, the phone check, then a notification
+#   first   the same, when another address is tried after this one: a skip here is not the end of
+#           the story, so it is not reported (the probe of the last address reports it)
 #   after   the line after pam_rssh: runs only when the phone did not authenticate (denied,
 #           timed out, gone, or skipped above). Sends `not-approved` and ALWAYS exits 0
 #   check   the phone check alone, for `install.sh doctor` (no flag, no notification)
+#
+# budget=<seconds>, optional and last: the phone check's whole time, above 0 and at most 4 (the
+# default). It exists so that two addresses can share the 4 s one dead phone may cost.
 #
 # DESKTOP NOTIFICATIONS (docs/DESKTOP.md). Everything beyond the phone check is a courtesy to
 # the person at the desk and can only ever make this probe SKIP the phone (the pause flag):
@@ -42,9 +51,16 @@
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 MODE=before
-case "${1:-}" in after|check) MODE="$1"; shift ;; esac
+case "${1:-}" in after|check|first) MODE="$1"; shift ;; esac
 # A user name becomes a file name: nothing that could leave the key directory.
 case "${PAM_USER:-}" in ''|.*|*/*) exit 1 ;; esac
+BUDGET=4.0
+if [ $# -eq 3 ]; then
+  case "$3" in budget=*) BUDGET="${3#budget=}" ;; *) exit 1 ;; esac
+  # Digits with at most one dot; python checks the range.
+  case "$BUDGET" in ''|.*|*[!0-9.]*|*.*.*) exit 1 ;; esac
+  set -- "$1" "$2"
+fi
 [ $# -eq 2 ] || exit 1
 case "$1" in phone=*) ;; *) exit 1 ;; esac
 case "$2" in keys=/*) ;; *) exit 1 ;; esac
@@ -172,10 +188,13 @@ emit() {
 # Nothing else is sent: an ordinary command line can hold a password. It is a courtesy: whatever the
 # phone answers, or fails to, the exit status is the same, and it never adds to the 4 s.
 phone_check() {
-python3 -I - "$PHONE" "$KEYFILE" "${1:-}" <<'PY'
+python3 -I - "$PHONE" "$KEYFILE" "${1:-}" "$BUDGET" <<'PY'
 import base64, socket, struct, sys, time
 
-BUDGET = 4.0                                     # seconds, all of it: connect and answer
+MAX_BUDGET = 4.0                                 # seconds, all of it: connect and answer
+BUDGET = float(sys.argv[4]) if len(sys.argv) > 4 else MAX_BUDGET
+if not 0 < BUDGET <= MAX_BUDGET:
+    sys.exit(1)
 end = time.monotonic() + BUDGET
 
 
@@ -276,14 +295,15 @@ esac
 
 # The pause flag first: paused means the phone is not even dialled, so it sees nothing.
 if [ "$CAN_EMIT" = 1 ] && as_user sh -c "$PAUSE_SH" sh "$EV_UID"; then
-  emit skipped paused
+  [ "$MODE" = first ] || emit skipped paused
   exit 1
 fi
 
 phone_check "$PPID"; rc=$?
-case "$rc" in
-  0) emit asking ;;
-  2) emit skipped wrong-key; rc=1 ;;
+case "$MODE:$rc" in
+  *:0) emit asking ;;
+  first:*) rc=1 ;;                                # the next address's probe says how it ended
+  *:2) emit skipped wrong-key; rc=1 ;;
   *) emit skipped away ;;
 esac
 exit "$rc"

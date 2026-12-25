@@ -70,8 +70,8 @@ fn probe_agent(ctx: &Ctx) -> (Config, Option<Status>) {
         Ok(t) => t,
         Err(e) => return broken(format!("Cannot read {}: {e}", ctx.pam.display())),
     };
-    let addr = match pam::phone_address(&text) {
-        Ok(a) => a,
+    let phone = match pam::phone(&text) {
+        Ok(p) => p,
         // A fresh install: nothing to fix, something to set up.
         Err(pam::Error::NoBlock) => return (Config::NotSetUp, None),
         Err(pam::Error::Damaged) => {
@@ -94,7 +94,7 @@ fn probe_agent(ctx: &Ctx) -> (Config, Option<Status>) {
     if keys.is_empty() {
         return (Config::NotSetUp, None);
     }
-    (Config::Ok, Some(agent::check(addr, &keys, agent::BUDGET)))
+    (Config::Ok, Some(agent::check_phone(&phone, &keys)))
 }
 
 /// The state icons, written where the tray host can read them (the runtime directory, which is

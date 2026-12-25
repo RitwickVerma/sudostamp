@@ -125,6 +125,11 @@ pause the phone path for a while. Setup and repair need a terminal and the exact
   and no pause. The word `after` is the first argument of the hook line:
   `auth [success=ignore ignore=ignore default=ignore] pam_exec.so quiet /usr/local/sbin/sudostamp-probe after phone=<addr> keys=<dir>`;
   `check` (for `doctor`) is the phone check alone, with no flag and no event.
+- **Two addresses** (docs/DESIGN.md, "LAN first, then the tailnet"). The LAN probe is called as `first`: it
+  sends `asking`, but not `skipped`, because the tailnet probe that follows decides. So a sudo still
+  sends one `asking` or one `skipped`; `phone` in it is the address that was asked (or the last one
+  tried). The hook's `not-approved` always names the LAN address. The tray is Ready if either
+  address answers.
 - **`command`** starts with sudo's own `argv[0]` (`sudo pacman -Syu`), as `/proc/<pid>/cmdline` has
   it; an empty argument shows as two spaces. When 512 characters of multi-byte text would pass 2048
   bytes, the command is cut further until the datagram fits.
@@ -147,7 +152,9 @@ pause the phone path for a while. Setup and repair need a terminal and the exact
   Steps are `pairing`, `install`, `test` and `apply`, each `start` then `ok`; a failure is one
   `fail` for the step that was running, then `done:false` with the reason in `text` (nothing
   follows `done`). `ask:"confirm"` is asked for the same questions the interactive run asks (an
-  older SudoStamp stack to migrate, a temporary Rust toolchain). The `test` step needs the person
+  older SudoStamp stack to migrate, a temporary Rust toolchain). With `--tailnet` there is one more
+  step, `tailnet`, sent once as `ok` after `pairing`: its text names the phone's tailnet address, or
+  warns that the phone gave none, or did not answer there, and the setup is LAN-only. The `test` step needs the person
   to approve on the phone: its start text says so.
 
 ### App implementation notes (where the desktop app pins down what the text above leaves open)
@@ -159,7 +166,8 @@ pause the phone path for a while. Setup and repair need a terminal and the exact
 - **Needs attention** comes from doctor's `fail`s except `phone`, which fails whenever the phone is
   away: the app's own REQUEST_IDENTITIES tells Away from a wrong key, and a wrong key is Needs
   attention.
-- **Fix buttons** run `pkexec <installer> apply|stage [--phone <ip:port>]` and nothing else; a `fix`
+- **Fix buttons** run `pkexec <installer> apply|stage [--phone <ip:port> [--tailnet-phone <ip:port>]]`
+  (the second only inside Tailscale's ranges) and nothing else; a `fix`
   naming `setup` opens Pair a phone (the address filled in); any other text is shown to copy, never
   run. The installer must be root-owned and writable by no one else, and so must every directory
   above it, or the app refuses to pkexec it; pkexec is /usr/bin/pkexec, never looked up in PATH.

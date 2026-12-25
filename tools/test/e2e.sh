@@ -23,6 +23,7 @@
 #       command), a symlink in the user's runtime directory reaching nothing of root's, a missing
 #       or wrong or stuck socket changing nothing and costing under the 500 ms cap, the pause flag (and
 #       never read as root), the hook after pam_rssh changing no result, an older block updated
+#   12k-12l. a second, tailnet address: LAN first, never two prompts, the shared 4 s, setup --tailnet
 #   13. doctor, also as JSON and without root; 15. setup --json against the mock phone
 #
 # Exit 0 only if every step behaved. CI runs this for each supported family.
@@ -842,6 +843,218 @@ check "and a PKEXEC_UID of 0 is not taken" \
   bash -c "env -u SUDO_USER -u SUDOSTAMP_USER PKEXEC_UID=0 bash '$I' doctor --json 2>/dev/null | grep -q '\"id\":\"user\",\"status\":\"warn\"'"
 rm -f /tmp/ask-nopw
 rm -f /tmp/run.sh /tmp/run-ran /tmp/ask-script /tmp/ask-denied /tmp/ask*.json /tmp/ask-json-check.py
+
+step "12k. a second, tailnet address: LAN first, and at most one of them ever asks"
+# Real libpam, real sudo. The block is the installer's own; two mock phones stand in for the phone's two
+# addresses, each with its own key (both pinned) and its own log, so it shows which one was asked. This
+# container cannot hold a 100.64/10 address, so after `apply` that address, and nothing else in
+# the block, is replaced by a second loopback one.
+LANP="127.0.0.1:7831"; TSP="127.0.0.2:7832"; TSA="100.64.0.10:7777"
+echo approve > /tmp/mode-lan; echo approve > /tmp/mode-ts
+lan_phone() { python3 "$W/tools/test/mock_agent.py" --port 7831 --pubkey-out /tmp/lan.pub --mode-file /tmp/mode-lan >> /tmp/lan.log 2>&1 & }
+ts_phone() { python3 "$W/tools/test/mock_agent.py" --host 127.0.0.2 --port 7832 --pubkey-out /tmp/ts.pub --mode-file /tmp/mode-ts >> /tmp/ts.log 2>&1 & }
+lan_phone; ts_phone
+for _ in $(seq 1 100); do [ -s /tmp/lan.pub ] && [ -s /tmp/ts.pub ] && break; sleep 0.1; done
+cp "$TARGET" /tmp/pam.one; cp "/etc/authorized_keys/$U.keys" /tmp/keys.one
+sed 's/ [^ ]*$/ sudostamp/' /tmp/lan.pub /tmp/ts.pub > "/etc/authorized_keys/$U.keys"
+
+state0="$(stack_state)"
+refusals=0
+for c in stage test apply; do
+  for bad in 192.0.2.9:7777 100.128.0.1:7777 '[fd00::1]:7777' "$(printf '%s\nauth sufficient pam_permit.so' "$TSA")" ''; do
+    bash "$I" $c --phone "$LANP" --tailnet-phone "$bad" > /tmp/ts-bad.log 2>&1; rc=$?
+    [ "$rc" = 2 ] && grep -q -- '--tailnet-phone must be' /tmp/ts-bad.log && refusals=$((refusals+1))
+  done
+done
+check "stage, test and apply refuse a --tailnet-phone outside Tailscale's ranges: exit 2" test "$refusals" = 15
+rm -rf /w4; cp -a "$W" /w4
+sed -i 's/^OS="$(uname -s)"$/OS=FreeBSD/' /w4/tools/install.sh
+refusals=0
+for c in stage test apply; do
+  bash /w4/tools/install.sh $c --phone "$LANP" --tailnet-phone "$TSA" > /tmp/ts-bsd.log 2>&1; rc=$?
+  [ "$rc" = 2 ] && grep -q 'cannot skip a line' /tmp/ts-bsd.log && refusals=$((refusals+1))
+done
+check "on OpenPAM all three refuse it: exit 2, saying why" test "$refusals" = 3
+check "and nothing of that touched the stack" test "$state0" = "$(stack_state)"
+
+bash "$I" apply --phone "$LANP" --tailnet-phone "$TSA" > /tmp/apply-ts.log 2>&1; rc=$?
+check "apply writes LAN, then tailnet, then the hook once" bash -c "[ $rc = 0 ] && [ \"\$(sed -n '/^# >>> SudoStamp/,/^# <<< SudoStamp/p' '$TARGET' | grep -oE 'probe (first |after )?phone=[^ ]*|ssh_agent_addr=[^ ]*' | tr '\n' ' ')\" = 'probe first phone=$LANP ssh_agent_addr=$LANP probe phone=$TSA ssh_agent_addr=$TSA probe after phone=$LANP ' ]"
+cp "$TARGET" /tmp/pam.two
+env -u SUDOSTAMP_PHONE bash "$I" apply > /tmp/apply-ts2.log 2>&1
+check "apply with no address keeps both: the same file" bash -c "[ \"\$(cksum < /tmp/pam.two)\" = \"\$(cksum < '$TARGET')\" ]"
+bash "$I" doctor > /tmp/doctor-ts.log 2>&1
+check "doctor: the block is current, and it says which address answers" \
+  bash -c "grep -q 'OK.*PAM block: present in .*, current, intact' /tmp/doctor-ts.log && grep -q 'OK.*phone: $LANP answers .*; $TSA, over the tailnet, does not now' /tmp/doctor-ts.log"
+bash "$I" rollback > /tmp/rollback-ts.log 2>&1
+check "rollback takes both paths out: the stack is what it was before SudoStamp" \
+  bash -c "if [ $had_target = 1 ]; then [ \"\$(cksum < '$before')\" = \"\$(cksum < '$TARGET')\" ]; else [ ! -f '$TARGET' ]; fi"
+bash "$I" apply --phone "$LANP" --tailnet-phone "$TSA" > /tmp/apply-ts.log 2>&1
+swap() { sed "s/$TSA/$TSP/" /tmp/pam.two > /tmp/pam.swapped; cat /tmp/pam.swapped > "$TARGET"; }
+swap
+check "(the test's own swap changed the tailnet address and nothing else)" \
+  bash -c "sed 's/$TSP/$TSA/' '$TARGET' | cksum | grep -qxF \"\$(cksum < /tmp/pam.two)\" && [ \"\$(grep -c '$TSP' '$TARGET')\" = 2 ]"
+
+nopw_fails() { ! su "$U" -c "sudo -k; sudo -S -p '' true </dev/null" >/dev/null 2>&1; }
+cnt() { local n; n="$(grep -c "^$1" "$2")"; echo "$n"; }
+# "checked" counts key listings: the probe asks for one and, when it passes, pam_rssh for another. So an
+# address that was asked once shows 2/1, one that was skipped 1/0, one never dialled 0/0.
+counts() { echo "LAN $(cnt identities: /tmp/lan.log) checked/$(cnt sign: /tmp/lan.log) asked, tailnet $(cnt identities: /tmp/ts.log)/$(cnt sign: /tmp/ts.log)"; }
+fresh() { : > /tmp/lan.log; : > /tmp/ts.log; ev_reset; }
+
+# (a)
+fresh; sudo_marker /tmp/e2e.empty ts-a; rc=$?; ev_wait 1
+echo "    (a) rc=$rc: $(counts)"
+check "(a) the LAN address approves: sudo runs, the tailnet address was never dialled" \
+  test "$rc:$(counts)" = "0:LAN 2 checked/1 asked, tailnet 0/0"
+check "(a) the desktop heard one asking" ev_is --events asking --phone "$LANP"
+# (b) The tailnet phone would say yes, so a second prompt would show as sudo running.
+echo deny > /tmp/mode-lan
+fresh; nopw_fails; rc=$?
+echo "    (b) refused=$rc: $(counts)"
+check "(b) denied on the LAN: no password, no sudo, and NOT asked again over the tailnet" \
+  test "$rc:$(counts)" = "0:LAN 2 checked/1 asked, tailnet 0/0"
+fresh; sudo_marker /tmp/e2e.pw ts-b; rc=$?; ev_wait 2
+echo "    (b) with the password rc=$rc: $(counts)"
+check "(b) and the password works, the tailnet still never dialled" \
+  test "$rc:$(counts)" = "0:LAN 2 checked/1 asked, tailnet 0/0"
+check "(b) the desktop heard asking, then not-approved" ev_is --events asking,not-approved
+# (c) dead in three ways: another key there, silent, and nothing there at all.
+for how in foreign stall gone; do
+  echo "$how" > /tmp/mode-lan
+  [ "$how" = gone ] && { pkill -f -- "--port 7831 " 2>/dev/null; sleep 0.5; }
+  fresh; sudo_marker /tmp/e2e.empty "ts-c-$how"; rc=$?; ev_wait 1
+  echo "    (c) LAN $how: rc=$rc: $(counts)"
+  check "(c) LAN $how, the tailnet address approves: sudo runs with no password" \
+    bash -c "[ $rc = 0 ] && ! grep -q '^sign:' /tmp/lan.log && [ \"\$(grep -c '^sign: approved' /tmp/ts.log)\" = 1 ]"
+  check "(c) LAN $how: the desktop heard one asking, for the tailnet address, and no skip" ev_is --events asking --phone "$TSP"
+done
+check "(c) sudostamp ask --check says ready through the tailnet address" ask_u "--check"
+echo deny > /tmp/mode-ts
+fresh; nopw_fails; rc=$?
+check "(c) denied over the tailnet: no password, no sudo" test "$rc:$(cnt sign: /tmp/ts.log)" = 0:1
+check "(c) and the password works" as_user_sudo "$PW"
+# (d) Both accept and never answer, the slowest a dead phone can be. Each mock logs how long it was
+# held: the probes' whole wait, without the time a loaded machine takes to start their processes.
+echo stall > /tmp/mode-lan; echo stall > /tmp/mode-ts
+: > /tmp/lan.pub; lan_phone; for _ in $(seq 1 100); do [ -s /tmp/lan.pub ] && break; sleep 0.1; done
+fresh; t0=$(date +%s%N)
+sudo_marker /tmp/e2e.pw ts-d; rc=$?
+wall=$(( ($(date +%s%N) - t0) / 1000000 )); ev_wait 2
+held="$(sed -n 's/^stall: released after \(.*\) s$/\1/p' /tmp/lan.log /tmp/ts.log | tr '\n' ' ')"
+echo "    (d) rc=$rc, phone held for ${held}s, the whole sudo $wall ms"
+check "(d) both dead: the password works" test "$rc" = 0
+# 0.15 s over: closing the sockets is the processes' exit, after the budget has ended.
+check "(d) the two waits are 1.5 s and 2.5 s, 4 s together" python3 -c '
+import sys
+a, b = (float(x) for x in sys.argv[1:])
+sys.exit(not (1.4 < a < 1.65 and 2.4 < b < 2.65 and a + b < 4.15))' $held
+check "(d) the desktop heard one skipped (away), then not-approved" ev_is --events skipped,not-approved --reason away
+ask_u "--check" > /tmp/ask-ts.log 2>&1; rc=$?
+check "(d) sudostamp ask --check: exit 75, naming both addresses" bash -c "[ $rc = 75 ] && grep -q '$LANP or $TSP' /tmp/ask-ts.log"
+echo approve > /tmp/mode-lan; echo approve > /tmp/mode-ts
+flag ': > paused'
+fresh; sudo_marker /tmp/e2e.pw ts-p; rc=$?; ev_wait 2
+check "paused: the password works, neither address was dialled" test "$rc:$(counts)" = "0:LAN 0 checked/0 asked, tailnet 0/0"
+check "paused: the desktop heard it once" ev_is --events skipped,not-approved --reason paused
+flag ':'
+# (e) No tailnet address: today's block and today's results, with a second phone there that would say yes.
+sed 's/ [^ ]*$/ sudostamp/' /tmp/lan.pub /tmp/ts.pub > "/etc/authorized_keys/$U.keys"
+bash "$I" apply --phone "$LANP" > /tmp/apply-lan.log 2>&1
+check "(e) apply --phone alone writes the LAN-only block: 5 lines, the one setup wrote but for the address" \
+  bash -c "[ \"\$(sed 's/$EVPHONE/$LANP/g' /tmp/pam.one | cksum)\" = \"\$(cksum < '$TARGET')\" ] && [ \"\$(sed -n '/^# >>> SudoStamp/,/^# <<< SudoStamp/p' '$TARGET' | grep -c .)\" = 5 ]"
+fresh; as_user_sudo ""; rc=$?
+echo deny > /tmp/mode-lan; nopw_fails; rc2=$?; as_user_sudo "$PW"; rc3=$?
+echo "    (e) approve=$rc deny=$rc2 password=$rc3: $(counts)"
+check "(e) approve, deny and the password as before; the tailnet address never dialled" \
+  test "$rc$rc2$rc3:$(counts)" = "000:LAN 6 checked/3 asked, tailnet 0/0"
+pkill -f -- "--port 7831 " 2>/dev/null; pkill -f -- "--port 7832 " 2>/dev/null
+
+step "12l. setup --tailnet"
+# pair.py's side of it (pairing v4) is not in this test: a wrapper notes the two options, answers
+# --tailnet-out with what /tmp/fake-tailnet holds, and leaves the pairing to the real pair.py.
+cp -a "$W/tools/." /w4/tools/
+mv /w4/tools/pair.py /w4/tools/pair_real.py
+cat > /w4/tools/pair.py <<'PY'
+import os, shutil, subprocess, sys
+args, opts = sys.argv[1:], {}
+for o in ("--tailnet-self", "--tailnet-out"):
+    if o in args:
+        i = args.index(o)
+        opts[o] = args[i + 1]
+        del args[i:i + 2]
+real = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pair_real.py")
+rc = subprocess.call([sys.executable, "-I", real] + args, close_fds=False)
+if args[0] == "pair":
+    with open("/tmp/fake-pair.args", "w") as f:
+        f.write("self=%s\n" % opts.get("--tailnet-self"))
+    if rc == 0 and "--tailnet-out" in opts:
+        shutil.copyfile("/tmp/fake-tailnet", opts["--tailnet-out"])
+sys.exit(rc)
+PY
+TI=/w4/tools/install.sh
+# The probe is the real one, except that this container has no 100.64.0.10: while /tmp/fake-ts-at exists,
+# its check of that address goes to the address in the file.
+sed -i 's|^MODE=before$|[ "$1 $2" = "check phone=100.64.0.10:7777" ] \&\& [ -s /tmp/fake-ts-at ] \&\& set -- check "phone=$(cat /tmp/fake-ts-at)" "$3"\n&|' /w4/tools/sudostamp-probe.sh
+check "(the stand-in is in the probe)" grep -q fake-ts-at /w4/tools/sudostamp-probe.sh
+fake_tailscale() {   # $1 = IPv4, $2 = IPv6; empty = none
+  printf '#!/bin/sh\ncase "$1 $2" in "ip -4") a="%s" ;; "ip -6") a="%s" ;; *) exit 1 ;; esac\n[ -n "$a" ] && echo "$a"\n' "$1" "$2" > /usr/local/bin/tailscale
+  chmod 0755 /usr/local/bin/tailscale
+}
+echo approve > /tmp/mode
+state0="$(stack_state)"
+bash "$TI" setup --phone 127.0.0.1:7841 --tailnet </dev/null > /tmp/setup-ts0.log 2>&1; rc=$?
+check "no tailscale here: exit 2, says so" bash -c "[ $rc = 2 ] && grep -q 'tailscale is not installed' /tmp/setup-ts0.log"
+fake_tailscale "" ""
+bash "$TI" setup --phone 127.0.0.1:7841 --tailnet </dev/null > /tmp/setup-ts1.log 2>&1; rc=$?
+check "no Tailscale address: exit 2, says so" bash -c "[ $rc = 2 ] && grep -q 'no Tailscale address' /tmp/setup-ts1.log"
+fake_tailscale 192.0.2.7 ""
+bash "$TI" setup --phone 127.0.0.1:7841 --tailnet </dev/null > /tmp/setup-ts2.log 2>&1; rc=$?
+check "an address outside the ranges: exit 2" bash -c "[ $rc = 2 ] && grep -q 'did not print one address' /tmp/setup-ts2.log"
+fake_tailscale 100.64.0.7 fd7a:115c:a1e0::7%eth0
+bash "$TI" setup --phone 127.0.0.1:7841 --tailnet </dev/null > /tmp/setup-ts2b.log 2>&1; rc=$?
+check "an address with a zone id: exit 2" bash -c "[ $rc = 2 ] && grep -q 'not one bare address' /tmp/setup-ts2b.log"
+fake_tailscale 100.64.0.7 fd7a:115c:a1e0::7
+bash "$TI" setup --phone 127.0.0.1:7841 --tailnet --key "$KEYLINE" </dev/null > /tmp/setup-ts3.log 2>&1; rc=$?
+check "with --key there is no pairing to carry the addresses: exit 2" bash -c "[ $rc = 2 ] && grep -q 'needs pairing' /tmp/setup-ts3.log"
+bash "$I" apply --tailnet > /dev/null 2>&1; rc=$?; bash "$I" setup --tailnet-phone "$TSA" </dev/null > /dev/null 2>&1; rc2=$?
+check "--tailnet is setup's, --tailnet-phone is not: exit 2" test "$rc$rc2" = 22
+echo 203.0.113.5:7777 > /tmp/fake-tailnet
+cp "/etc/authorized_keys/$U.keys" /tmp/keys.before
+pairing_phone 7841
+type_code_from /tmp/p7841.code | bash "$TI" setup --phone 127.0.0.1:7841 --tailnet > /tmp/setup-ts4.log 2>&1; rc=$?
+check "a phone address that is not a tailnet one is refused after pairing, before anything is pinned" \
+  bash -c "[ $rc != 0 ] && grep -q 'tailnet address that is not one' /tmp/setup-ts4.log && [ \"\$(cksum < /tmp/keys.before)\" = \"\$(cksum < /etc/authorized_keys/$U.keys)\" ]"
+check "through all of that the stack is unchanged" test "$state0" = "$(stack_state)"
+
+printf '100.64.0.10:7777\n[fd7a:115c:a1e0::10]:7777\n' > /tmp/fake-tailnet
+echo 127.0.0.1:7842 > /tmp/fake-ts-at        # the switch on the phone is on: it answers there, with the new key
+pairing_phone 7842
+type_code_from /tmp/p7842.code | bash "$TI" setup --phone 127.0.0.1:7842 --tailnet > /tmp/setup-ts5.log 2>&1
+check "setup --tailnet succeeds" grep -q "Done. Every sudo now asks your phone first" /tmp/setup-ts5.log
+check "pair.py was given both of this computer's addresses, IPv4 first" grep -qxF "self=100.64.0.7,fd7a:115c:a1e0::7" /tmp/fake-pair.args
+check "the block has the LAN address, then the first of the phone's tailnet addresses" \
+  bash -c "[ \"\$(grep -o 'ssh_agent_addr=[^ ]*' '$TARGET' | tr '\n' ' ')\" = 'ssh_agent_addr=127.0.0.1:7842 ssh_agent_addr=100.64.0.10:7777 ' ]"
+check "sudo works via the phone with NO password" as_user_sudo ""
+
+# The phone reports its address whatever the person chose. With the switch off it does not answer there.
+rm -f /tmp/fake-ts-at
+pairing_phone 7844
+python3 "$W/tools/test/drive_setup.py" "$TI" 127.0.0.1:7844 /tmp/p7844.code /tmp/setup-ts7.out --tailnet > /tmp/setup-ts7.res 2>&1
+check "reported, but no answer over Tailscale: setup succeeds, and the tailnet event says it was not set up" \
+  bash -c "grep -q '^RESULT done=true .*steps=pairing:start,pairing:ok,tailnet:ok,install:start' /tmp/setup-ts7.res && grep -q '\"step\":\"tailnet\".*did not answer over Tailscale' /tmp/setup-ts7.out && grep -q 'WARN.*did not answer over Tailscale' /tmp/setup-ts7.out.stderr"
+check "and the block is LAN-only" bash -c "[ \"\$(grep -c pam_rssh '$TARGET')\" = 1 ] && grep -q 'ssh_agent_addr=127.0.0.1:7844' '$TARGET' && ! grep -q 100.64 '$TARGET'"
+
+: > /tmp/fake-tailnet
+pairing_phone 7843
+python3 "$W/tools/test/drive_setup.py" "$TI" 127.0.0.1:7843 /tmp/p7843.code /tmp/setup-ts6.out --tailnet > /tmp/setup-ts6.res 2>&1
+sed 's/^/    | /' /tmp/setup-ts6.res
+check "the phone's Tailscale was off (--json): setup still succeeds, with a tailnet event saying so" \
+  bash -c "grep -q '^RESULT done=true .*steps=pairing:start,pairing:ok,tailnet:ok,install:start' /tmp/setup-ts6.res && grep -q '\"step\":\"tailnet\",\"status\":\"ok\",\"text\":\"LAN only: the phone.s Tailscale was off while pairing' /tmp/setup-ts6.out"
+check "and the human text warns" grep -q "WARN.*LAN only: the phone's Tailscale was off while pairing" /tmp/setup-ts6.out.stderr
+check "and the block is LAN-only" bash -c "[ \"\$(grep -c pam_rssh '$TARGET')\" = 1 ] && grep -q 'ssh_agent_addr=127.0.0.1:7843' '$TARGET'"
+pkill -f -- "--port 784[1234] " 2>/dev/null
+rm -rf /w4 /usr/local/bin/tailscale /tmp/fake-tailnet /tmp/fake-pair.args /tmp/fake-ts-at
+cat /tmp/pam.one > "$TARGET"; cat /tmp/keys.one > "/etc/authorized_keys/$U.keys"
 
 step "12i. with the phone gone the desktop hears skipped (away)"
 stop_listener; start_listener
